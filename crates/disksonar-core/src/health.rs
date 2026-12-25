@@ -291,6 +291,26 @@ fn add_ata_evidence(
             ));
         }
 
+        // Without a confirmed layout a raw count never moves the score, with one
+        // exception: many bad sectors on a hard drive put its data at risk, and
+        // hard drives count them alike in these IDs.
+        if !use_raw
+            && kind == DiskKind::Hdd
+            && let Some((counter, count)) =
+                crate::ata::scored_counter(kind, None, attribute.id, attribute.raw)
+            && counter_is_critical(counter, count)
+        {
+            *cap = cap.min(20.0);
+            evidence.critical_failure = true;
+            evidence.available = true;
+            add_warning(warnings, counter_warning(counter));
+            provenance.push(format!(
+                "ATA ID {} ({}), raw count {count}: many bad sectors on a hard drive",
+                counter.id(),
+                counter.label()
+            ));
+        }
+
         // Generic 1..=254 range follows current smartctl documentation; vendor
         // exceptions require a verified profile. Retain unavailable bytes
         // without using them for threshold evidence or confidence.
@@ -1261,6 +1281,32 @@ mod tests {
                 .warnings
                 .contains(&HealthWarningReason::AtaCountersCritical)
         );
+    }
+
+    #[test]
+    fn many_bad_sectors_on_a_hard_drive_warn_without_a_confirmed_layout() {
+        use HealthOutcome::{Fail, Unknown};
+        let ambiguous = ata_attribute(5, [200, 0, 1, 0, 0, 0]);
+        for (kind, attribute, outcome) in [
+            (DiskKind::Hdd, counter(5, 100), Fail),
+            (DiskKind::Hdd, counter(197, 10), Fail),
+            (DiskKind::Hdd, counter(198, 10), Fail),
+            (DiskKind::Hdd, counter(5, 99), Unknown),
+            (DiskKind::Hdd, counter(197, 9), Unknown),
+            (DiskKind::Hdd, counter(9, 50_000), Unknown),
+            (DiskKind::Hdd, ambiguous, Unknown),
+            (DiskKind::Ssd, counter(5, 100), Unknown),
+        ] {
+            let id = attribute.id;
+            let mut telemetry = Telemetry::default();
+            telemetry.retain_ata(AtaHealth {
+                attributes: vec![attribute],
+                thresholds_available: false,
+            });
+            let result = score_health(kind, &telemetry);
+            assert_eq!(result.outcome, outcome, "{kind:?} {id}");
+            assert_eq!(result.warnings.len(), usize::from(outcome == Fail));
+        }
     }
 
     #[test]
