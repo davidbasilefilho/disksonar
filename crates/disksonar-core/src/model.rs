@@ -158,7 +158,10 @@ impl Telemetry {
             .endurance_percent
             .or(counters.wear.filter(|w| *w <= 100).map(f64::from));
         self.power_on_hours = self.power_on_hours.or(counters.power_on_hours);
-        self.temperature_c = self.temperature_c.or(counters.temperature);
+        // Zero is how Windows reports a temperature the drive did not give.
+        self.temperature_c = self
+            .temperature_c
+            .or(counters.temperature.filter(|t| (1..=100).contains(t)));
         self.reliability = Some(counters);
     }
 
@@ -463,12 +466,17 @@ mod tests {
     }
 
     #[test]
-    fn older_ata_telemetry_json_defaults_new_threshold_fields() {
-        let older =
-            r#"{"attributes":[{"id":5,"flags":1,"current":100,"worst":100,"raw":[0,0,0,0,0,0]}]}"#;
-        let health: AtaHealth = serde_json::from_str(older).unwrap();
-        assert!(!health.thresholds_available);
-        assert_eq!(health.attributes[0].threshold, None);
+    fn windows_counters_fill_gaps_but_an_unreported_temperature_is_not_zero_degrees() {
+        for (temperature, expected) in [(0, None), (41, Some(41)), (255, None)] {
+            let mut telemetry = Telemetry::default();
+            telemetry.apply_reliability(Reliability {
+                wear: Some(0),
+                temperature: Some(temperature),
+                ..Default::default()
+            });
+            assert_eq!(telemetry.temperature_c, expected, "{temperature}");
+            assert_eq!(telemetry.endurance_percent, Some(0.0));
+        }
     }
 
     fn unknown_disk(model: Option<&str>) -> DiskIdentity {

@@ -200,9 +200,7 @@ impl Dashboard {
     }
 }
 
-/// The keys of the window: arrows and Tab switch disks (not with Ctrl, Alt or
-/// Super held, which belong to the system), Up and Down scroll the panel, `q`
-/// and Esc quit. Page keys are left to rune, which scrolls the panel.
+/// Collect the answer of a running export, checking again until it arrives.
 pub fn poll(state: &mut Dashboard, _: f64, tx: &mut Tx) -> bool {
     use crate::{export::Outcome, locale::tr};
     use std::sync::mpsc::TryRecvError;
@@ -259,6 +257,9 @@ fn start_export(state: &mut Dashboard, tx: &mut Tx) {
     }
 }
 
+/// The keys of the window: Left and Right switch disks (not with Ctrl, Alt or
+/// Super held, which belong to the system), Up and Down scroll the panel, Ctrl+E
+/// exports, `q` and Esc quit. Tab and the page keys are left to rune.
 pub fn on_key(state: &mut Dashboard, event: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = event.mods;
     let plain = !(mods.cmd || mods.ctrl || mods.alt || mods.logo);
@@ -413,6 +414,7 @@ pub fn view(state: &Dashboard, cx: &mut Cx<Dashboard>) -> El {
         )
         .children(state.export_status.as_ref().map(|message| {
             text(message.clone())
+                .role("status")
                 .font(CAPTION)
                 .color(palette.theme.text)
                 .padding(6.0)
@@ -695,6 +697,7 @@ fn settings_page(state: &Dashboard, palette: &Palette) -> El {
                 "Não foi possível salvar as preferências.",
                 "Could not save preferences.",
             ))
+            .role("alert")
             .font(BODY)
             .color(t.text),
         );

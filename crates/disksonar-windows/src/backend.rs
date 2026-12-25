@@ -112,7 +112,14 @@ mod windows {
     };
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
-        System::IO::DeviceIoControl,
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::{
+                self, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_PREDICT_FAILURE,
+                IOCTL_STORAGE_QUERY_PROPERTY, SMART_RCV_DRIVE_DATA,
+            },
+        },
     };
 
     const DIGCF_PRESENT: u32 = 0x0000_0002;
@@ -124,18 +131,18 @@ mod windows {
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
-    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = ctl_code(0x2d, 0x0500, 0, 0);
-    const IOCTL_DISK_GET_LENGTH_INFO: u32 = ctl_code(0x07, 0x0017, 0, 1);
-    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = ctl_code(0x2d, 0x0420, 0, 0);
-    const IOCTL_ATA_PASS_THROUGH: u32 = ctl_code(0x04, 0x040b, 0, 3);
-    const IOCTL_SCSI_PASS_THROUGH: u32 = ctl_code(0x04, 0x0401, 0, 3);
-    const IOCTL_SMART_RCV_DRIVE_DATA: u32 = ctl_code(0x07, 0x0022, 0, 3);
-    const IOCTL_STORAGE_PREDICT_FAILURE: u32 = ctl_code(0x2d, 0x0440, 0, 1);
-    const STORAGE_DEVICE_PROPERTY: u32 = 0;
-    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
-    const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = 12;
-    const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
-    const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
+    // From ntddscsi.h; windows-sys keeps these two under an unrelated feature.
+    const IOCTL_ATA_PASS_THROUGH: u32 = 0x0004_d02c;
+    const IOCTL_SCSI_PASS_THROUGH: u32 = 0x0004_d004;
+    // The Windows headers are the source of these numbers, never a hand-made copy.
+    const STORAGE_DEVICE_PROPERTY: u32 = Ioctl::StorageDeviceProperty as u32;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 =
+        Ioctl::StorageDeviceSeekPenaltyProperty as u32;
+    const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = Ioctl::StorageDeviceTemperatureProperty as u32;
+    const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 =
+        Ioctl::StorageAdapterProtocolSpecificProperty as u32;
+    const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 =
+        Ioctl::StorageDeviceProtocolSpecificProperty as u32;
     const PROPERTY_STANDARD_QUERY: u32 = 0;
     const PROTOCOL_TYPE_NVME: u32 = 3;
     const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
@@ -151,10 +158,6 @@ mod windows {
     const BUS_TYPE_USB: u32 = 7;
     /// STORAGE_TEMPERATURE_DATA_DESCRIPTOR header plus a few sensors.
     const TEMPERATURE_OUTPUT_LEN: usize = 24 + 16 * 8;
-
-    const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
-        (device_type << 16) | (access << 14) | (function << 2) | method
-    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -400,10 +403,19 @@ mod windows {
 
     fn capacity(device: &Device) -> Option<u64> {
         let mut bytes = [0u8; 8];
-        let n = ioctl(device, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut bytes).ok()?;
-        (n >= 8)
-            .then(|| get_i64(&bytes, 0).unwrap_or_default())
-            .and_then(|v| u64::try_from(v).ok())
+        let length = match ioctl(device, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut bytes) {
+            Ok(n) if n >= 8 => get_i64(&bytes, 0),
+            // The length needs read access. The geometry does not, and its size
+            // follows the 24-byte DISK_GEOMETRY.
+            _ => {
+                let mut geometry = [0u8; 256];
+                match ioctl(device, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geometry) {
+                    Ok(n) if n >= 32 => get_i64(&geometry, 24),
+                    _ => None,
+                }
+            }
+        };
+        length.and_then(|v| u64::try_from(v).ok())
     }
 
     fn device_index(device: &Device, fallback: u32) -> u32 {
@@ -539,7 +551,9 @@ mod windows {
                 }
             };
             let display_path = String::from_utf16_lossy(&path[..path.len().saturating_sub(1)]);
-            let opened = open_path(&path);
+            // Windows denies read access to a disk without elevation. Opening it with
+            // no access still answers its name, bus, kind and size.
+            let opened = open_path(&path).or_else(|_| open_path_access(&path, 0));
             let fallback_index = member.saturating_sub(1);
             let (index, model, serial, firmware, bus, capacity_bytes, kind) =
                 if let Ok(device) = opened {
@@ -824,8 +838,8 @@ mod windows {
         // The packed 16-byte SENDCMDOUTPARAMS header is followed by one sector.
         let input = legacy_smart_input(feature);
         let mut output = [0u8; 16 + 512];
-        let returned = send(device, IOCTL_SMART_RCV_DRIVE_DATA, &input, &mut output)
-            .map_err(AtaCommandError::Io)?;
+        let returned =
+            send(device, SMART_RCV_DRIVE_DATA, &input, &mut output).map_err(AtaCommandError::Io)?;
         legacy_smart_response(&output, returned).map(|sector| sector.to_vec())
     }
 
@@ -1498,16 +1512,7 @@ mod windows {
         }
 
         #[test]
-        fn scsi_pass_through_ioctl_matches_the_documented_code() {
-            assert_eq!(IOCTL_SCSI_PASS_THROUGH, 0x0004_d004);
-            assert_eq!(STORAGE_DEVICE_TEMPERATURE_PROPERTY, 12);
-            let input = storage_property_input(STORAGE_DEVICE_TEMPERATURE_PROPERTY, &[0]).unwrap();
-            assert_query_header(&input, STORAGE_DEVICE_TEMPERATURE_PROPERTY);
-        }
-
-        #[test]
         fn legacy_smart_receive_header_uses_documented_sector_request() {
-            assert_eq!(IOCTL_SMART_RCV_DRIVE_DATA, 508040);
             for (feature, sector_number) in
                 [(ATA_SMART_READ_DATA, 0), (ATA_SMART_READ_THRESHOLDS, 1)]
             {
@@ -1550,7 +1555,7 @@ mod windows {
                 ATA_SMART_READ_DATA,
                 |handle, code, input, output| {
                     assert_eq!(handle, &selected_interface);
-                    assert_eq!(code, IOCTL_SMART_RCV_DRIVE_DATA);
+                    assert_eq!(code, SMART_RCV_DRIVE_DATA);
                     assert_eq!(input.len(), 32);
                     assert_eq!(output.len(), 16 + 512);
                     assert_eq!(input[12], 0, "the OS selects the target from the handle");
@@ -1589,150 +1594,6 @@ mod windows {
             );
         }
 
-        fn diagnostic_observation(
-            identity: &DiskIdentity,
-            result: &Result<Telemetry, QueryError>,
-        ) -> serde_json::Value {
-            let summary = match result {
-                Ok(telemetry) => {
-                    let health_score =
-                        disksonar_core::health::score_health(identity.kind, telemetry);
-                    let ata = match &telemetry.ata {
-                        QueryState::Success(health) => {
-                            let attributes: Vec<_> = health
-                                .attributes
-                                .iter()
-                                .map(|attribute| {
-                                    serde_json::json!({
-                                        "id": attribute.id,
-                                        "flags": attribute.flags,
-                                        "current": attribute.current,
-                                        "worst": attribute.worst,
-                                        "threshold": attribute.threshold,
-                                        "raw": attribute.raw,
-                                    })
-                                })
-                                .collect();
-                            serde_json::json!({
-                                "state": "readable",
-                                "attribute_count": attributes.len(),
-                                "attributes": attributes,
-                                "thresholds_available": health.thresholds_available,
-                            })
-                        }
-                        QueryState::Failed { message } => serde_json::json!({
-                            "state": "failed",
-                            "message": message,
-                        }),
-                        QueryState::Unsupported => serde_json::json!({"state": "unsupported"}),
-                        QueryState::NotQueried => serde_json::json!({"state": "not_queried"}),
-                    };
-                    serde_json::json!({
-                        "ata": ata,
-                        "nvme": telemetry.nvme,
-                        "normalized": {
-                            "endurance_percent_used": telemetry.endurance_percent,
-                            "ata_profile": telemetry.ata_profile,
-                            "power_on_hours": telemetry.power_on_hours,
-                            "temperature_c": telemetry.temperature_c,
-                            "overall_failure": telemetry.overall_failure,
-                        },
-                        "health_score": {
-                            "score": health_score.score,
-                            "outcome": health_score.outcome,
-                            "confidence": health_score.confidence,
-                            "provenance": health_score.provenance,
-                            "warnings": health_score.warnings,
-                        },
-                    })
-                }
-                Err(error) => serde_json::json!({
-                    "query_error": format!("{:?}: {}", error.state, error.message),
-                }),
-            };
-            serde_json::json!({
-                "index": identity.index,
-                "model": identity.model,
-                "bus": identity.bus,
-                "kind": format!("{:?}", identity.kind),
-                "query": summary,
-            })
-        }
-
-        #[test]
-        fn diagnostic_report_includes_raw_ata_data_normalized_fields_and_score() {
-            let identity = DiskIdentity {
-                id: "test-disk".into(),
-                index: 0,
-                model: Some("MACROVIP MV240GB".into()),
-                serial: None,
-                firmware: None,
-                capacity_bytes: None,
-                bus: Some("SATA".into()),
-                kind: DiskKind::Ssd,
-            };
-            let telemetry = Telemetry {
-                ata: QueryState::Success(disksonar_core::model::AtaHealth {
-                    attributes: vec![disksonar_core::model::AtaAttribute {
-                        id: 202,
-                        flags: 0x0018,
-                        current: 100,
-                        worst: 100,
-                        threshold: Some(1),
-                        raw: [0x34, 0x12, 0, 0, 0, 0],
-                    }],
-                    thresholds_available: true,
-                }),
-                overall_failure: QueryState::Success(false),
-                ..Default::default()
-            };
-            let report = diagnostic_observation(&identity, &Ok(telemetry));
-            assert_eq!(report["model"], "MACROVIP MV240GB");
-            assert!(report.get("serial").is_none());
-            assert_eq!(report["query"]["ata"]["attribute_count"], 1);
-            assert_eq!(report["query"]["ata"]["attributes"][0]["raw"][0], 0x34);
-            assert_eq!(report["query"]["ata"]["attributes"][0]["threshold"], 1);
-            assert_eq!(
-                report["query"]["normalized"]["endurance_percent_used"],
-                serde_json::Value::Null
-            );
-            assert_eq!(
-                report["query"]["normalized"]["overall_failure"]["state"],
-                "success"
-            );
-            assert_eq!(
-                report["query"]["normalized"]["overall_failure"]["value"],
-                false
-            );
-            assert_eq!(report["query"]["health_score"]["score"], 100);
-            assert_eq!(report["query"]["health_score"]["outcome"], "pass");
-            assert!(report["query"]["health_score"]["provenance"].is_array());
-            assert_eq!(
-                report["query"]["health_score"]["warnings"],
-                serde_json::json!([])
-            );
-        }
-
-        #[test]
-        #[ignore = "requires elevated physical-drive access; set CHKDSK_HARDWARE_REPORT to an absolute report path"]
-        fn physical_disk_smart_diagnostic() {
-            let report_path = std::env::var_os("CHKDSK_HARDWARE_REPORT")
-                .expect("set CHKDSK_HARDWARE_REPORT to an absolute report path");
-            let report_path = std::path::PathBuf::from(report_path);
-            assert!(report_path.is_absolute(), "report path must be absolute");
-            let disks = discover().expect("native disk discovery");
-            let observations: Vec<_> = disks
-                .iter()
-                .map(|identity| diagnostic_observation(identity, &query(identity)))
-                .collect();
-            let report = serde_json::json!({
-                "discovered": disks.len(),
-                "observations": observations,
-            });
-            std::fs::write(report_path, serde_json::to_vec_pretty(&report).unwrap())
-                .expect("write hardware report");
-        }
-
         #[test]
         fn ata_error_and_status_output_registers_reject_failed_completions() {
             let rejected_read_data = [0x04, 1, 0, 0x4f, 0xc2, 0xa0, 0x51, 0];
@@ -1760,50 +1621,17 @@ mod windows {
             assert_eq!(ata_completion_error(&clean_completion), None);
         }
 
-        fn assert_query_header(input: &[u8], property: u32) {
-            assert_eq!(input.len() % 4, 0);
-            assert_eq!(get_u32(input, 0), Some(property));
-            assert_eq!(get_u32(input, 4), Some(PROPERTY_STANDARD_QUERY));
-        }
-
         #[test]
-        fn storage_property_input_preserves_empty_payload_and_query_abi() {
-            let input = storage_property_input(STORAGE_DEVICE_PROPERTY, &[]).unwrap();
-
-            assert_eq!(
-                input,
-                [
-                    STORAGE_DEVICE_PROPERTY.to_le_bytes().as_slice(),
-                    PROPERTY_STANDARD_QUERY.to_le_bytes().as_slice(),
-                    &[0; 4],
-                ]
-                .concat()
-            );
-            assert_eq!(input.len(), 12);
-            assert_query_header(&input, STORAGE_DEVICE_PROPERTY);
-        }
-
-        #[test]
-        fn storage_property_input_pads_only_after_one_byte_payload() {
-            let input =
-                storage_property_input(STORAGE_DEVICE_SEEK_PENALTY_PROPERTY, &[0xA5]).unwrap();
-
-            assert_eq!(input.len(), 12);
-            assert_query_header(&input, STORAGE_DEVICE_SEEK_PENALTY_PROPERTY);
-            assert_eq!(&input[8..9], &[0xA5]);
-            assert_eq!(&input[9..], &[0; 3]);
-        }
-
-        #[test]
-        fn storage_property_input_preserves_protocol_payload_and_header_abi() {
-            let protocol: Vec<u8> = (0..40).collect();
-            let input =
-                storage_property_input(STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY, &protocol)
-                    .unwrap();
-
-            assert_eq!(input.len(), 48);
-            assert_query_header(&input, STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY);
-            assert_eq!(&input[8..], protocol);
+        fn storage_property_input_writes_the_header_and_pads_the_payload() {
+            for (payload, padded) in [
+                (vec![], vec![0; 4]),
+                (vec![0xA5], vec![0xA5, 0, 0, 0]),
+                ((0..40).collect(), (0..40).collect::<Vec<u8>>()),
+            ] {
+                let input = storage_property_input(50, &payload).unwrap();
+                assert_eq!(input[..8], [50, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(input[8..], padded);
+            }
         }
     }
 }

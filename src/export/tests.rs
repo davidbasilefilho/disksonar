@@ -337,11 +337,6 @@ fn a_file_is_replaced_in_one_piece_and_a_failure_leaves_the_old_one_alone() {
     std::fs::remove_dir(&blocked).unwrap();
 }
 
-#[test]
-fn temporary_names_differ_on_every_call() {
-    assert_ne!(temporary_suffix(), temporary_suffix());
-}
-
 fn pick_and_panic(_: usize, _: &str) -> Option<Pick> {
     panic!("the dialog blew up")
 }

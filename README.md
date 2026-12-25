@@ -10,15 +10,15 @@ A GUI requer Windows 10/11 com GPU compatível com DirectX 12 ou Vulkan. Basta a
 
 O painel mostra a porcentagem de resistência restante quando há desgaste medido. Em SSDs NVMe, a origem é Percentage Used. Quando uma leitura direta está incompleta, o painel também consulta os contadores de confiabilidade do Windows associados ao mesmo caminho de disco. Um desgaste informado de zero é diferente de um campo ausente. A especificação pública do MACROVIP MV240GB não documenta as unidades dos atributos SMART por firmware. O valor bruto de 09 fica em **Informações avançadas**. [Ficha do fabricante](https://macrovip.com/en/produto/ssd-macrovip-premium-240gb-2-5-sata-3-mv240gb/)
 
-Quando uma consulta requer privilégios adicionais, o aplicativo oferece uma tentativa de elevação pelo consentimento normal do Windows. Se o usuário cancelar, a janela continua disponível com os dados obtidos. As cenas de teste e capturas usam somente fixtures.
+O Windows costuma negar a leitura SMART a quem não é administrador. Quando isso acontece, o aplicativo pede a elevação uma vez, pelo consentimento normal do Windows. Se o usuário cancelar, a janela continua disponível com os dados obtidos: nome, tipo e capacidade de cada disco. As cenas de teste e capturas usam somente fixtures.
 
 ## Pontuação e limites
 
-- A nota de 0 a 100 é determinística, mas não representa probabilidade de falha nem certificação do disco. Com evidência utilizável, notas acima de 50 são classificadas como saudáveis e notas até 50 como atenção; sem evidência utilizável, o estado é **Indisponível** e nenhuma nota é exibida.
+- A nota de 0 a 100 é determinística, mas não representa probabilidade de falha nem certificação do disco. Ela define o estado e aparece na exportação; o número em destaque na janela é a resistência restante. Nota até 50 ou qualquer aviso leva a **Atenção**; uma falha relatada pelo próprio dispositivo leva a **Crítico**. Uma leitura sem fonte de desgaste é **Limitada**, e sem evidência utilizável o estado é **Indisponível**.
 - Para NVMe, a heurística considera percentual de desgaste usado, reserva disponível e avisos críticos reportados pelo dispositivo; condições críticas aplicam limites máximos à nota. Não há padrão portátil confiável para interpretar universalmente atributos ATA brutos: eles podem ser exibidos, mas não afetam a nota sem mapeamento específico e verificado por modelo.
 - A ETA é uma extrapolação indicativa até 100% de desgaste usado, baseada no segmento atual de histórico desde a leitura mais antiga após o último reset/regressão do contador até a mais recente. Exige pelo menos 24 horas entre observações e aumento positivo de até dez pontos percentuais por dia; leituras iguais, regressivas ou dados insuficientes não estabelecem tendência. HDDs não recebem previsão. A ETA não prevê falhas nem garante vida útil.
-- O histórico fica em `%APPDATA%\disksonar\historico.json` (ou na pasta temporária do usuário quando `%APPDATA%` não está definido). Na primeira execução sem histórico próprio, lê o histórico anterior de `%APPDATA%\chkdsk\historico.json` e salva as novas amostras em `disksonar`. O arquivo anterior é preservado. Mantém até 35 dias por disco: amostras por hora nos sete dias mais recentes e por dia antes disso. Uma regressão do contador de desgaste descarta o histórico anterior daquele disco para iniciar uma nova linha de base.
-- O aplicativo não altera discos e normalmente não precisa de privilégios elevados. Windows, driver, controlador ou adaptador USB podem bloquear consultas SMART; elevar privilégios não torna disponível uma telemetria que o dispositivo ou controlador não fornece.
+- O histórico fica em `%APPDATA%\disksonar\historico.json` (ou na pasta temporária do usuário quando `%APPDATA%` não está definido). Na primeira execução sem histórico próprio, lê o histórico anterior de `%APPDATA%\chkdsk\historico.json` e salva as novas amostras em `disksonar`. O arquivo anterior é preservado. Um histórico que não pode ser lido é renomeado para `historico.json.invalido`, e um novo começa. Mantém até 35 dias por disco: amostras por hora nos sete dias mais recentes e por dia antes disso. Uma regressão do contador de desgaste descarta o histórico anterior daquele disco para iniciar uma nova linha de base.
+- O aplicativo não altera discos. Windows, driver, controlador ou adaptador USB podem bloquear consultas SMART; elevar privilégios não torna disponível uma telemetria que o dispositivo ou controlador não fornece.
 
 ## Configurações
 
@@ -29,7 +29,9 @@ Abra **Configurações** na barra lateral ou no menu da janela compacta. Tema ac
 - `←` / `→` : alternar entre discos.
 - `↑` / `↓` (ou `k` / `j`): rolar o painel do disco; `Page Up`, `Page Down`, `Home` e `End` também rolam.
 - Clique em um disco da lista para selecioná-lo; a roda do mouse rola o painel sob o ponteiro.
-- `q` ou `Esc`: sair. Fechar a janela também encerra o aplicativo.
+- `Tab` move o foco entre os controles; `Enter` ou `Espaço` aciona o controle em foco.
+- `Ctrl+E`: exportar.
+- `q` ou `Esc`: sair (com o menu de discos aberto, `Esc` só o fecha). Fechar a janela também encerra o aplicativo.
 
 ## Desenvolvimento
 
@@ -44,10 +46,10 @@ mise exec -- cargo run
 
 O build usa [rune](https://github.com/anomalyco/rune) fixado em um commit exato (`rev` em `Cargo.toml`); atualize-o de propósito, nunca por branch. Fora do Windows o aplicativo compila e os testes rodam, mas a lista de discos fica vazia (a coleta nativa é só para Windows). No Linux, o rune precisa de `libxkbcommon-dev` e `libwayland-dev`; para renderizar sem GPU, `mesa-vulkan-drivers` com `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`.
 
-Capturas sem disco real (discos de exemplo em `src/fixtures.rs`; cenas: `saudavel`, `atencao`, `indisponivel`, `carregando`, `falha`, `vazio`, `procurando`, `descoberta`):
+Capturas sem disco real (discos de exemplo em `src/fixtures.rs`; cenas: `saudavel`, `atencao`, `indisponivel`, `carregando`, `falha`, `vazio`, `procurando`, `descoberta`, `macrovip`, `settings`):
 
 ```powershell
-cargo run --features scenes -- --snap captura.png --scene saudavel --size 1100x720 --scale 2 --theme dark
+mise exec -- cargo run --features scenes -- --snap captura.png --scene saudavel --size 1100x720 --scale 2 --theme dark
 ```
 
 Validação e compilação:
@@ -62,11 +64,11 @@ mise run setup-hook
 mise run release
 ```
 
-`validation` confere formatação, regras de release, linkers MSVC, Clippy, testes x64 e compilação nas duas arquiteturas. Se você já instalou o hook antigo, execute `prek uninstall` antes de migrar. `setup-hook` instala o pre-commit local do hk. A cada commit, ele executa `mise run fmt` e `mise run clippy` no projeto inteiro, inclusive quando apenas a documentação muda. `release` gera builds otimizados; as tarefas `release-arm64`, `release-x64` e `release-x64-baseline` compilam as duas interfaces de cada perfil.
+`validation` confere formatação, regras de release, linkers MSVC, Clippy, testes x64 e compilação nas duas arquiteturas. Se você já instalou o hook antigo, execute `prek uninstall` antes de migrar. `setup-hook` instala o pre-commit local do hk. A cada commit, ele executa a formatação e o Clippy, só quando o commit altera Rust ou as dependências. A CI executa a validação completa em cada push. `release` gera builds otimizados; as tarefas `release-arm64`, `release-x64` e `release-x64-baseline` compilam o executável de um perfil.
 
 ## Releases
 
-Tags estáveis seguem exatamente `v{versão}` e não aceitam versão SemVer pré-lançamento. Builds de desenvolvimento usam `v{versão}-dev-{sha7}`. Cada pacote contém três executáveis independentes com o prefixo `disksonar-{versão}[-dev-{sha7}]-` e um arquivo `SHA256SUMS.txt`.
+Tags estáveis seguem exatamente `v{versão}` e não aceitam versão SemVer pré-lançamento. Pré-releases usam `v{versão}-dev-{sha40}` ou `v{versão}-pr-{número}-{sha40}`. Cada pacote contém três executáveis independentes com o prefixo `disksonar-{versão}[-dev-{sha7}]-` e um arquivo `SHA256SUMS.txt`.
 
 | Perfil | Executável (sufixo) | Requisitos |
 | --- | --- | --- |
@@ -98,7 +100,7 @@ Cada comando verifica os três executáveis e o manifesto e instala o perfil esc
 | `pr-N` | HEAD atual do PR aberto N, fora de rascunho, no próprio repositório, para `main` ou `dev`. Requer uma execução **pull_request** associada ao número, base e SHA. |
 | `pr` | Entre os PRs elegíveis e verificados acima, o de maior data de **committer** do HEAD. Em caso de empate, vence o maior número de PR. |
 
-Os canais de teste consultam a API em modo leitura. O identificador do artefato, o SHA completo e o digest SHA-256 do ZIP vinculam a instalação à execução. A resolução se repete após o download. Se outra execução, novo commit ou fechamento do PR mudar a seleção, a instalação para. Uma conclusão atrasada não escreve um alias remoto. Artefatos expirados e mudanças incompatíveis no workflow exigem nova validação ou atualização do checkout confiável. Uma versão instalada é identificada por SHA, ID do artefato/release, interface e perfil. A posição da release na página do GitHub e a data do upload não participam da seleção.
+Os canais de teste consultam a API em modo leitura. O identificador do artefato, o SHA completo e o digest SHA-256 do ZIP vinculam a instalação à execução. A resolução se repete após o download. Se outra execução, novo commit ou fechamento do PR mudar a seleção, a instalação para. Uma conclusão atrasada não escreve um alias remoto. Artefatos expirados e mudanças incompatíveis no workflow exigem nova validação ou atualização do checkout confiável. Uma versão instalada é identificada por SHA, ID do artefato/release e perfil. A posição da release na página do GitHub e a data do upload não participam da seleção.
 
 **Ativação de dev.** A branch existente `dev` tem histórico próprio. O canal acompanha somente o HEAD validado da branch dev. A publicação é feita pelo workflow confiável da branch padrão. Para rollback de `dev`, reverta em Git e valide o novo HEAD. A mesma regra vale para atualizar ou reverter o código de um PR.
 

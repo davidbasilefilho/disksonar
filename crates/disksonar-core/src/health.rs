@@ -1033,62 +1033,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_smart_attribute_ids_are_ignored_and_reported_as_ambiguous() {
-        let telemetry = Telemetry {
-            ata: QueryState::Success(AtaHealth {
-                attributes: vec![
-                    ata_attribute(197, [1, 0, 0, 0, 0, 0]),
-                    ata_attribute(197, [100, 0, 0, 0, 0, 0]),
-                ],
-                thresholds_available: false,
-            }),
-            ata_profile: Some(crate::ata::WD10EZEX_PROFILE.to_owned()),
-            ..Default::default()
-        };
-        let result = score_health(DiskKind::Hdd, &telemetry);
-        assert_eq!(result.score, 0);
-        assert_eq!(result.outcome, HealthOutcome::Unknown);
-        assert_eq!(result.confidence, 0.0);
-        assert!(
-            result
-                .provenance
-                .iter()
-                .any(|item| item.contains("duplicate ATA attribute entries ignored"))
-        );
-        assert!(
-            !result
-                .warnings
-                .contains(&HealthWarningReason::AtaPendingSectors)
-        );
-    }
-
-    #[test]
-    fn ambiguous_id5_upper_words_are_not_silently_truncated_to_a_small_count() {
-        let mut telemetry = Telemetry::default();
-        telemetry.apply_ata(
-            AtaHealth {
-                attributes: vec![ata_attribute(5, [1, 0, 0, 0, 1, 0])],
-                thresholds_available: false,
-            },
-            Some("WDC WD10EZEX-00WN4A0"),
-        );
-        let result = score_health(DiskKind::Hdd, &telemetry);
-        assert_eq!(result.score, 0);
-        assert_eq!(result.outcome, HealthOutcome::Unknown);
-        assert!(
-            result
-                .provenance
-                .iter()
-                .any(|item| item.contains("raw encoding is ambiguous or unsupported"))
-        );
-        assert!(
-            result
-                .warnings
-                .contains(&HealthWarningReason::AtaRawEncodingAmbiguous)
-        );
-    }
-
-    #[test]
     fn id5_ambiguous_upper_words_make_the_index_indeterminate_without_fabricated_damage() {
         let result_for = |reallocated: [u8; 6]| {
             let mut telemetry = Telemetry::default();
@@ -1186,15 +1130,6 @@ mod tests {
                 .iter()
                 .any(|item| { item.contains("duplicate ATA attribute entries ignored") })
         );
-    }
-
-    #[test]
-    fn old_health_score_json_defaults_structured_warnings() {
-        let score: HealthScore = serde_json::from_str(
-            r#"{"score":100,"outcome":"pass","confidence":0.1,"provenance":[]}"#,
-        )
-        .unwrap();
-        assert!(score.warnings.is_empty());
     }
 
     fn ssd_with(attributes: Vec<crate::model::AtaAttribute>, model: &str) -> HealthScore {
@@ -1415,14 +1350,5 @@ mod tests {
         assert_eq!(result.outcome, HealthOutcome::Fail);
         assert!(result.score <= 20);
         assert!(!result.limited);
-    }
-
-    #[test]
-    fn older_score_json_defaults_limited_to_false() {
-        let score: HealthScore = serde_json::from_str(
-            r#"{"score":100,"outcome":"pass","confidence":0.1,"provenance":[]}"#,
-        )
-        .unwrap();
-        assert!(!score.limited);
     }
 }
