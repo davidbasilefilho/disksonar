@@ -20,7 +20,7 @@ Rode só as verificações do que mudou; a CI executa a validação completa em 
 
 - Use as constantes do `windows-sys` para códigos e propriedades do Windows. Um número copiado à mão errado só aparece como leitura ausente.
 - Todo texto da janela passa por `locale::tr`, com a versão em português e em inglês.
-- Atributos ATA brutos não têm unidade confirmada: mostre o valor, sem interpretá-lo.
+- Atributos ATA brutos não têm unidade confirmada: mostre o valor, sem interpretá-lo. A única exceção é o aviso de muitos setores com defeito em disco rígido (`health.rs`).
 - `channel-install` e o publicador só aceitam execuções cujo `.github/workflows/validation.yml` é igual ao de `main`. Ao mudar esse arquivo em `dev`, as pré-releases param até a mudança chegar a `main`.
 
 ## Branches
