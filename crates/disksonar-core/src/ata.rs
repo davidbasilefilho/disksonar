@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct ModelProfile {
     pub family: &'static str,
     pub lifetime_used_attribute: u8,
-    pub lifetime_used_label_pt_br: &'static str,
-    pub lifetime_remaining_label_pt_br: &'static str,
 }
 
 /// Narrow HDD profile used to interpret selected ATA raw counters. SMART raw
@@ -371,8 +369,6 @@ pub(crate) fn profile(model: Option<&str>) -> Option<ModelProfile> {
     Some(ModelProfile {
         family: family?,
         lifetime_used_attribute: 202,
-        lifetime_used_label_pt_br: "Vida útil usada",
-        lifetime_remaining_label_pt_br: "Vida útil restante",
     })
 }
 
@@ -383,22 +379,6 @@ fn is_optional_one_letter_suffix(suffix: &str) -> bool {
 pub(crate) fn endurance_used_percent(model: Option<&str>, id: u8, raw: [u8; 6]) -> Option<u8> {
     let profile = profile(model)?;
     (id == profile.lifetime_used_attribute).then(|| raw_u48(raw).min(100) as u8)
-}
-
-/// Short, user-facing Brazilian Portuguese labels for supported attributes.
-pub(crate) fn attribute_name_pt_br(model: Option<&str>, id: u8) -> Option<&'static str> {
-    if id == 202 {
-        return profile(model).map(|profile| profile.lifetime_remaining_label_pt_br);
-    }
-    None
-}
-
-#[allow(dead_code)] // Exposed for the UI's raw-value column when it is rendered.
-pub(crate) fn raw_attribute_name_pt_br(model: Option<&str>, id: u8) -> Option<&'static str> {
-    if id == 202 {
-        return profile(model).map(|profile| profile.lifetime_used_label_pt_br);
-    }
-    attribute_name_pt_br(model, id)
 }
 
 /// The low word of a raw field: the primary count of a `raw16(raw16)` layout.
@@ -437,14 +417,6 @@ mod tests {
             assert_eq!(unique_attribute(&duplicate, 202), None, "rows {values:?}");
         }
         assert_eq!(unique_attribute(&one, 5), None);
-    }
-
-    #[test]
-    fn raw_hdd_ids_are_unlabeled_without_a_model_profile() {
-        for id in [5, 9, 177, 194, 197, 198, 202] {
-            assert_eq!(attribute_name_pt_br(Some("MacroVIP MV240GB"), id), None);
-            assert_eq!(raw_attribute_name_pt_br(Some("MacroVIP MV240GB"), id), None);
-        }
     }
 
     #[test]
@@ -597,19 +569,9 @@ mod tests {
         ] {
             let profile = profile(Some(model)).unwrap();
             assert_eq!(profile.lifetime_used_attribute, 202);
-            assert_eq!(profile.lifetime_used_label_pt_br, "Vida útil usada");
-            assert_eq!(profile.lifetime_remaining_label_pt_br, "Vida útil restante");
             assert_eq!(
                 endurance_used_percent(Some(model), 202, [23, 0, 0, 0, 0, 0]),
                 Some(23)
-            );
-            assert_eq!(
-                attribute_name_pt_br(Some(model), 202),
-                Some("Vida útil restante")
-            );
-            assert_eq!(
-                raw_attribute_name_pt_br(Some(model), 202),
-                Some("Vida útil usada")
             );
         }
         assert_eq!(profile(Some("Crucial MX500")), None);

@@ -8,8 +8,14 @@ hooks {
     fix = false
     stage = false
     steps {
-      ["rustfmt"] { check = "mise run fmt" }
-      ["clippy"] { check = "mise run clippy" }
+      ["rustfmt"] {
+        glob = List("**/*.rs")
+        check = "mise run fmt"
+      }
+      ["clippy"] {
+        glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock")
+        check = "mise run clippy"
+      }
     }
   }
 }

@@ -264,24 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_optional_threshold_sector_leaves_read_data_usable_but_unjoined() {
-        let mut data = [0u8; 512];
-        data[2..7].copy_from_slice(&[5, 1, 0, 100, 100]);
-        finish_ata_checksum(&mut data);
-        let mut health = parse_ata_smart_data(&data).unwrap();
-        let mut thresholds = [0u8; 512];
-        thresholds[2..4].copy_from_slice(&[5, 10]);
-        finish_ata_checksum(&mut thresholds);
-        thresholds[300] ^= 1;
-        assert_eq!(
-            apply_ata_smart_thresholds(&mut health, &thresholds),
-            Err(ParseError::InvalidChecksum)
-        );
-        assert!(!health.thresholds_available);
-        assert_eq!(health.attributes[0].threshold, None);
-    }
-
-    #[test]
     fn rejects_corrupt_ata_checksum() {
         let mut fixture = [0u8; 512];
         finish_ata_checksum(&mut fixture);

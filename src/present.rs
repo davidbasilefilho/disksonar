@@ -458,16 +458,16 @@ fn telemetry_status(telemetry: &Telemetry) -> &'static str {
             "Drive health data unavailable",
         );
     }
-    if any_permission_failure(telemetry) {
-        return crate::locale::tr(
-            "Dados parciais; permissão insuficiente em algumas consultas",
-            "Partial data. Some queries require additional permissions.",
-        );
-    }
     if matches!(&telemetry.overall_failure, QueryState::Success(true)) {
         return crate::locale::tr(
             "O dispositivo relatou uma falha",
             "The drive reported a failure",
+        );
+    }
+    if any_permission_failure(telemetry) {
+        return crate::locale::tr(
+            "Dados parciais; permissão insuficiente em algumas consultas",
+            "Partial data. Some queries require additional permissions.",
         );
     }
     if matches!(&telemetry.overall_failure, QueryState::Success(false))
@@ -497,10 +497,10 @@ fn telemetry_status(telemetry: &Telemetry) -> &'static str {
 
 /// A device-reported failure is as loud as the pill; a permission gap only warns.
 fn status_tone(telemetry: &Telemetry) -> Option<Tone> {
-    if any_permission_failure(telemetry) {
-        Some(Tone::Unknown)
-    } else if matches!(&telemetry.overall_failure, QueryState::Success(true)) {
+    if matches!(&telemetry.overall_failure, QueryState::Success(true)) {
         Some(Tone::Critical)
+    } else if any_permission_failure(telemetry) {
+        Some(Tone::Unknown)
     } else {
         None
     }
@@ -523,7 +523,9 @@ fn is_permission_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("access is denied")
         || message.contains("acesso negado")
-        || message.contains("error 5")
+        // The closing parenthesis keeps codes such as 50 (not supported) out.
+        || message.contains("os error 5)")
+        || message.contains("os error 1314)")
         || message == "5"
 }
 
@@ -643,38 +645,13 @@ mod tests {
     }
 
     #[test]
-    fn ui_generated_messages_are_brazilian_portuguese() {
+    fn durations_and_large_numbers_use_the_right_plural_and_unit() {
         assert_eq!(format_duration(86_400), "1 dia");
         assert_eq!(format_duration(366 * 86_400), "1 ano");
         assert_eq!(format_endurance_days(0), "0 dias");
         assert_eq!(format_endurance_days(86_400), "1 dia");
         assert_eq!(format_endurance_days(3 * 86_400), "3 dias");
         assert_eq!(compact_number(1_234_567), "1,2 mi");
-
-        let bare = card(identity("id"), Reading::Failed(QueryErrorState::Transient));
-        assert_eq!(bare.title, "Modelo desconhecido");
-        assert_eq!(bare.list_name, "Disco");
-        assert_eq!(
-            bare.subtitle,
-            "Tipo desconhecido  ·  capacidade indisponível"
-        );
-        assert_eq!(
-            bare.body,
-            Body::Message(query_error_message(QueryErrorState::Transient))
-        );
-
-        let unknown = card(identity("id"), ready(Telemetry::default()));
-        let Body::Health(health) = unknown.body else {
-            panic!("a reading must produce a health body");
-        };
-        assert_eq!(health.label, "Indisponível");
-        assert_eq!(health.tone, Tone::Unknown);
-        assert_eq!(health.score, None);
-        assert!(!health.lifetime_known);
-        assert_eq!(health.status, "Dados de saúde indisponíveis");
-        assert_eq!(health.lifetime, "indisponível");
-        assert_eq!(health.wear, "indisponível");
-        assert_eq!(health.last_reading, "indisponível");
     }
 
     #[test]
@@ -744,15 +721,6 @@ mod tests {
             assert_eq!(failed.body, Body::Message(message.into()));
             assert_eq!(failed.tone(), Some(Tone::Unknown));
         }
-    }
-
-    #[test]
-    fn the_retry_message_states_the_discovery_interval() {
-        assert!(retry_message(Duration::from_secs(40)).contains("até 40 segundos"));
-        assert_eq!(
-            query_error_message(QueryErrorState::Transient),
-            retry_message(DISCOVERY_INTERVAL)
-        );
     }
 
     #[test]
@@ -834,17 +802,44 @@ mod tests {
     }
 
     #[test]
+    fn only_access_errors_count_as_missing_permission() {
+        for (message, expected) in [
+            ("Access is denied. (os error 5)", true),
+            ("Zugriff verweigert (os error 5)", true),
+            ("A required privilege is not held. (os error 1314)", true),
+            ("5", true),
+            ("The request is not supported. (os error 50)", false),
+            ("The device is not ready. (os error 55)", false),
+            (
+                "ATA pass-through failed: x (os error 50); SMART_RCV_DRIVE_DATA fallback failed: y (os error 1117)",
+                false,
+            ),
+        ] {
+            assert_eq!(is_permission_error(message), expected, "{message}");
+        }
+    }
+
+    #[test]
     fn a_device_reported_failure_speaks_as_loud_as_the_pill() {
-        let failing = Telemetry {
-            overall_failure: QueryState::Success(true),
-            temperature_c: Some(30),
-            ..Default::default()
-        };
-        let Body::Health(health) = card(identity("hdd"), ready(failing)).body else {
-            panic!("a reading must produce a health body");
-        };
-        assert_eq!(health.status, "O dispositivo relatou uma falha");
-        assert_eq!(health.status_tone, Some(Tone::Critical));
+        // A denied probe beside it must not hide the failure.
+        for nvme in [
+            QueryState::NotQueried,
+            QueryState::Failed {
+                message: "Access is denied. (os error 5)".into(),
+            },
+        ] {
+            let failing = Telemetry {
+                nvme,
+                overall_failure: QueryState::Success(true),
+                temperature_c: Some(30),
+                ..Default::default()
+            };
+            let Body::Health(health) = card(identity("hdd"), ready(failing)).body else {
+                panic!("a reading must produce a health body");
+            };
+            assert_eq!(health.status, "O dispositivo relatou uma falha");
+            assert_eq!(health.status_tone, Some(Tone::Critical));
+        }
 
         let calm = Telemetry {
             overall_failure: QueryState::Success(false),

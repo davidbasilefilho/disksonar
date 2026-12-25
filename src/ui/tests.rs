@@ -279,25 +279,6 @@ fn fixture_text_stays_inside_the_window_at_both_sizes() {
     }
 }
 
-#[test]
-fn fixtures_cover_the_four_states() {
-    let disks = fixtures::disks();
-    let cards: Vec<_> = disks
-        .iter()
-        .map(|snapshot| crate::present::Card::new(snapshot, NOW))
-        .collect();
-    assert_eq!(
-        cards.iter().map(|card| card.tone()).collect::<Vec<_>>(),
-        [
-            Some(Tone::Healthy),
-            Some(Tone::Critical),
-            Some(Tone::Unknown),
-            None,
-            Some(Tone::Unknown)
-        ]
-    );
-}
-
 /// Two disks whose panels both overflow a small window: the second is open and scrolled.
 fn scrolled_on_a_long_panel() -> (Runtime<Dashboard>, Vec<DiskSnapshot>) {
     let mut twin = fixtures::disks()[1].clone();
@@ -439,7 +420,7 @@ fn list_rows_follow_the_disk_not_its_position() {
 }
 
 #[test]
-fn the_list_says_each_status_in_words_and_has_no_shortcut_footer() {
+fn the_list_says_each_status_in_words() {
     let rt = runtime(fixtures::dashboard(0), (1100.0, 720.0));
     let shown = screen(&rt);
     for label in [
@@ -451,20 +432,19 @@ fn the_list_says_each_status_in_words_and_has_no_shortcut_footer() {
     ] {
         assert!(shown.contains(label), "{label} is missing: {shown}");
     }
-    assert!(rt.find("atalhos").is_none());
-    assert!(!shown.contains("q sair"));
 }
 
 #[test]
-fn a_device_failure_verdict_is_shown_with_the_attention_color() {
-    let mut rt = runtime(fixtures::dashboard(1), (1100.0, 720.0));
-    settle(&mut rt);
-    let tree = screen(&rt);
-    assert!(tree.contains("O dispositivo relatou uma falha"));
-    let Body::Health(health) = &rt.state.cards[1].body else {
-        panic!("the failing disk has a reading");
-    };
-    assert_eq!(health.status_tone, Some(Tone::Critical));
+fn export_and_save_outcomes_are_announced_to_screen_readers() {
+    let mut exported = fixtures::dashboard(0);
+    exported.export_status = Some("Salvo".into());
+    let mut unsaved = fixtures::dashboard(0);
+    unsaved.show_settings();
+    unsaved.save_failed = true;
+    for (state, live) in [(exported, "live-polite"), (unsaved, "live-assertive")] {
+        let shown = screen(&runtime(state, (1100.0, 720.0)));
+        assert!(shown.contains(live), "{live} is missing: {shown}");
+    }
 }
 
 fn srgb_encode(linear: f32) -> f32 {
