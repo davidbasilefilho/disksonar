@@ -25,4 +25,4 @@ Rode só as verificações do que mudou; a CI executa a validação completa em 
 
 ## Branches
 
-Abra o branch a partir de `dev`, com o nome `release/<versão>/<tipo>/<mudança>` (por exemplo `release/0.1.0/fix/historico`), e o PR para `dev`. Só `dev` vai para `main`.
+Abra o branch a partir de `dev`, com o nome `release/<versão>/<tipo>/<mudança>` (por exemplo `release/0.1.0/fix/historico`), e o PR para `dev`. Só `dev` vai para `main`. O título do PR vira o commit, no formato `fix: corrige a leitura`, e o check `pull-request` confere o título e as branches.
