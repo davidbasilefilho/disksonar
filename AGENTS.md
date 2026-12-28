@@ -1,6 +1,6 @@
 # disksonar
 
-Aplicativo Windows em Rust; os scripts de build e release em `scripts/` rodam com Bun. O [README](README.md) descreve o uso, as regras de pontuação e as releases.
+Aplicativo Windows em Rust; os scripts de build e release em `scripts/` rodam com Bun. O [README](README.md) apresenta o aplicativo. As regras de pontuação estão em [docs/diagnostico.md](docs/diagnostico.md), e as releases em [docs/releases.md](docs/releases.md).
 
 ## Onde fica cada coisa
 
