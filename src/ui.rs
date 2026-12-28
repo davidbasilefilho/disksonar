@@ -65,6 +65,9 @@ impl Notice {
 }
 
 pub struct Dashboard {
+    snapshots: Vec<crate::collector::DiskSnapshot>,
+    export_receiver: Option<std::sync::mpsc::Receiver<Option<crate::export::Outcome>>>,
+    export_status: Option<String>,
     pub preferences: crate::settings::Settings,
     pub system_motion_off: Option<bool>,
     pub preferences_path: Option<std::path::PathBuf>,
@@ -82,6 +85,9 @@ pub struct Dashboard {
 impl Default for Dashboard {
     fn default() -> Self {
         Self {
+            snapshots: Vec::new(),
+            export_receiver: None,
+            export_status: None,
             preferences: Default::default(),
             system_motion_off: None,
             preferences_path: None,
@@ -125,6 +131,7 @@ impl Dashboard {
                 };
                 let changed =
                     cards != self.cards || selected != self.selected || notice != self.notice;
+                self.snapshots = snapshots;
                 (self.cards, self.selected, self.notice) = (cards, selected, notice);
                 changed
             }
@@ -193,13 +200,71 @@ impl Dashboard {
     }
 }
 
-/// The keys of the window: arrows and Tab switch disks (not with Ctrl, Alt or
-/// Super held, which belong to the system), Up and Down scroll the panel, `q`
-/// and Esc quit. Page keys are left to rune, which scrolls the panel.
+/// Collect the answer of a running export, checking again until it arrives.
+pub fn poll(state: &mut Dashboard, _: f64, tx: &mut Tx) -> bool {
+    use crate::{export::Outcome, locale::tr};
+    use std::sync::mpsc::TryRecvError;
+    let Some(rx) = &state.export_receiver else {
+        return false;
+    };
+    let result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => {
+            tx.wake_after(std::time::Duration::from_millis(150));
+            return false;
+        }
+        Err(TryRecvError::Disconnected) => {
+            Some(Outcome::Failed(crate::export::Failure::Interrupted))
+        }
+    };
+    state.export_receiver = None;
+    state.export_status = result.map(|result| match result {
+        Outcome::Saved { name } => format!("{} {name}", tr("Salvo em", "Saved as")),
+        Outcome::Unavailable => tr("Exportação indisponível", "Export unavailable").into(),
+        Outcome::Failed(reason) => reason.message().into(),
+    });
+    true
+}
+
+fn start_export(state: &mut Dashboard, tx: &mut Tx) {
+    let Some(picker) = crate::export::PICKER else {
+        return;
+    };
+    if state.snapshots.is_empty() || state.export_receiver.is_some() {
+        return;
+    }
+    let owner = crate::export::owner_window();
+    let snapshots = state.snapshots.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    state.export_status = None;
+    let worker = std::thread::Builder::new()
+        .name("disksonar-export".into())
+        .spawn(move || {
+            let result = crate::export::run_isolated(
+                &snapshots,
+                now_unix(),
+                owner,
+                Some(picker),
+                crate::export::stored_history,
+            );
+            let _ = sender.send(result);
+        });
+    if worker.is_ok() {
+        state.export_receiver = Some(receiver);
+        tx.wake_after(std::time::Duration::from_millis(150));
+    } else {
+        state.export_status = Some(crate::export::Failure::Start.message().into());
+    }
+}
+
+/// The keys of the window: Left and Right switch disks (not with Ctrl, Alt or
+/// Super held, which belong to the system), Up and Down scroll the panel, Ctrl+E
+/// exports, `q` and Esc quit. Tab and the page keys are left to rune.
 pub fn on_key(state: &mut Dashboard, event: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = event.mods;
     let plain = !(mods.cmd || mods.ctrl || mods.alt || mods.logo);
     match &event.key {
+        Key::Text(text) if mods.ctrl && text.eq_ignore_ascii_case("e") => start_export(state, tx),
         Key::Escape if state.menu_open => {
             state.menu_open = false;
             tx.focus("disk-menu", true);
@@ -343,9 +408,40 @@ pub fn view(state: &Dashboard, cx: &mut Cx<Dashboard>) -> El {
                 .center_y()
                 .pl(cx.chrome_insets().leading + 16.0)
                 .pr(cx.chrome_insets().trailing)
-                .child(text("disksonar").font(BODY_STRONG).color(brand_ink(dark))),
+                .child(text("disksonar").font(BODY_STRONG).color(brand_ink(dark)))
+                .child(rune::el().grow(1.0))
+                .children(export_button(state, &palette)),
         )
+        .children(state.export_status.as_ref().map(|message| {
+            text(message.clone())
+                .role("status")
+                .font(CAPTION)
+                .color(palette.theme.text)
+                .padding(6.0)
+        }))
         .child(content)
+}
+
+fn export_button(state: &Dashboard, palette: &Palette) -> Option<El> {
+    if !crate::export::SUPPORTED || state.snapshots.is_empty() {
+        return None;
+    }
+    let label = crate::locale::tr("Exportar", "Export");
+    let t = palette.theme;
+    Some(
+        row()
+            .key("export")
+            .label(label)
+            .role("button")
+            .focusable(true)
+            .padding(6.0)
+            .mr(8.0)
+            .radius(6.0)
+            .center_y()
+            .hover(t.hover)
+            .on_press_tx(start_export)
+            .child(text(label).font(BODY).color(t.text)),
+    )
 }
 
 pub fn disk_key(id: &str) -> u64 {
@@ -601,6 +697,7 @@ fn settings_page(state: &Dashboard, palette: &Palette) -> El {
                 "Não foi possível salvar as preferências.",
                 "Could not save preferences.",
             ))
+            .role("alert")
             .font(BODY)
             .color(t.text),
         );
@@ -819,7 +916,7 @@ fn health_body(page: El, health: &Health, palette: &Palette, advanced: bool) -> 
 
 fn attributes(rows: &[AttributeRow], palette: &Palette) -> El {
     let t = palette.theme;
-    let line = |cells: [&str; 4], style: TextStyle, color: Color| {
+    let line = |cells: [&str; 5], style: TextStyle, color: Color| {
         let cell = |content: &str, width: f32, align: Align| {
             text(content.to_owned())
                 .font(style)
@@ -828,11 +925,12 @@ fn attributes(rows: &[AttributeRow], palette: &Palette) -> El {
                 .align(align)
         };
         row()
-            .gap(16.0)
-            .child(cell(cells[0], 40.0, Align::Start))
-            .child(cell(cells[1], 56.0, Align::End))
-            .child(cell(cells[2], 56.0, Align::End))
-            .child(text(cells[3].to_owned()).font(style).color(color).grow(1.0))
+            .gap(8.0)
+            .child(cell(cells[0], 28.0, Align::Start))
+            .child(cell(cells[1], 44.0, Align::End))
+            .child(cell(cells[2], 32.0, Align::End))
+            .child(cell(cells[3], 48.0, Align::End))
+            .child(text(cells[4].to_owned()).font(style).color(color).grow(1.0))
     };
     let mut table = col()
         .key("atributos")
@@ -858,6 +956,7 @@ fn attributes(rows: &[AttributeRow], palette: &Palette) -> El {
                     "ID",
                     crate::locale::tr("Atual", "Current"),
                     crate::locale::tr("Pior", "Worst"),
+                    crate::locale::tr("Limite", "Limit"),
                     crate::locale::tr("Bruto", "Raw"),
                 ],
                 CAPTION,
@@ -871,6 +970,7 @@ fn attributes(rows: &[AttributeRow], palette: &Palette) -> El {
                 &attribute.id,
                 &attribute.current,
                 &attribute.worst,
+                &attribute.threshold,
                 &attribute.raw,
             ],
             BODY,

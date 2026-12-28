@@ -22,6 +22,13 @@ const SCENES: &[ui::Scene] = fixtures::SCENES;
 const SCENES: &[ui::Scene] = &[];
 
 fn main() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     if std::env::args().nth(1).as_deref() == Some("--build-profile") {
         println!("{}", disksonar::CPU_PROFILE);
         return;
@@ -46,6 +53,7 @@ fn main() {
         scenes: SCENES,
         families: FAMILIES,
         on_key: Some(ui::on_key),
+        poll: Some(ui::poll),
         ..AppSpec::new(TITLE, (1100.0, 720.0), ui::Dashboard::default, ui::view)
     });
     let app = app.init(move || {
@@ -61,7 +69,8 @@ fn main() {
     // Collection starts after the first frame; headless captures never start it.
     let mut started = false;
     let restore = resume;
-    let app = app.on_ready(move |_| {
+    let app = app.on_ready(move |window| {
+        disksonar::export::remember_owner(window);
         if !fixture && !std::mem::replace(&mut started, true) {
             let handle = handle.clone();
             #[cfg(windows)]

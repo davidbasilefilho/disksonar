@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    io::Write,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread,
@@ -205,11 +205,12 @@ fn record_reading(history: &mut History, identity: &DiskIdentity, telemetry: &Te
     let Some(timestamp_unix_secs) = next_timestamp(history, &identity.id) else {
         return false;
     };
-    let score = score_health(identity.kind, telemetry);
+    let kind = telemetry.effective_kind(identity);
+    let score = score_health(kind, telemetry);
     let sample = HealthSample {
         disk_id: identity.id.clone(),
         timestamp_unix_secs,
-        kind: identity.kind,
+        kind,
         endurance_percent: telemetry.endurance_percent,
         power_on_hours: telemetry.power_on_hours,
         score: (score.outcome != HealthOutcome::Unknown).then_some(score.score),
@@ -252,8 +253,9 @@ pub fn spawn(deliver: impl FnMut(Update) + Send + 'static) {
 }
 
 fn run(path: PathBuf, mut deliver: impl FnMut(Update)) {
-    let history = load_initial_history(&path);
-    let mut collector = Collector::new(history, spawn_history_writer(path));
+    let (history, writable) = open_history(&path);
+    let writer = writable.then(|| spawn_history_writer(path)).flatten();
+    let mut collector = Collector::new(history, writer);
     let (sender, receiver) = mpsc::channel();
     let mut next_discovery = Instant::now();
     loop {
@@ -327,9 +329,30 @@ pub fn history_path() -> PathBuf {
         .join("historico.json")
 }
 
+/// The history of this run, and whether the run may write it. A damaged file is
+/// renamed, so the first new sample does not erase it. One that cannot be opened,
+/// or renamed, may still be good: it is left alone and this run saves nothing.
+fn open_history(path: &Path) -> (History, bool) {
+    match read_history(path) {
+        Ok(history) => (history, true),
+        Err(error) if error.kind() == ErrorKind::NotFound => (load_initial_history(path), true),
+        // What the decoder reports, as opposed to a failure to read the file.
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            ) =>
+        {
+            let aside = path.with_extension("json.invalido");
+            (History::default(), std::fs::rename(path, aside).is_ok())
+        }
+        Err(_) => (History::default(), false),
+    }
+}
+
 // The legacy snapshot remains intact. Only a genuinely absent destination can
 // inherit it. The writer commits future snapshots atomically at the new path.
-fn load_initial_history(path: &Path) -> History {
+pub(crate) fn load_initial_history(path: &Path) -> History {
     if let Err(error) = std::fs::metadata(path)
         && error.kind() == std::io::ErrorKind::NotFound
         && let Some(base) = path.parent().and_then(Path::parent)
@@ -340,10 +363,11 @@ fn load_initial_history(path: &Path) -> History {
 }
 
 fn load_history(path: &Path) -> History {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<History>(&bytes).ok())
-        .unwrap_or_default()
+    read_history(path).unwrap_or_default()
+}
+
+fn read_history(path: &Path) -> std::io::Result<History> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
 fn spawn_history_writer(path: PathBuf) -> Option<Sender<History>> {
@@ -526,6 +550,29 @@ mod tests {
         .unwrap();
         assert_eq!(load_initial_history(&new).version, 4);
         assert_eq!(std::fs::read(&old).unwrap(), bytes);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_history_is_set_aside_instead_of_overwritten() {
+        let base =
+            std::env::temp_dir().join(format!("disksonar-unreadable-{}", std::process::id()));
+        let path = base.join("disksonar/historico.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{\"version\":1,\"samples\":[{").unwrap();
+        let (history, writable) = open_history(&path);
+        assert_eq!(history, History::default());
+        assert!(writable);
+        write_snapshot(&path, &history).unwrap();
+        assert_eq!(
+            std::fs::read(path.with_extension("json.invalido")).unwrap(),
+            b"{\"version\":1,\"samples\":[{"
+        );
+        // A path that cannot be read as a file may still hold a good history.
+        let locked = base.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        assert!(!open_history(&locked).1);
+        assert!(locked.exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 

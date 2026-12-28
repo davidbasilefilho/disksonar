@@ -104,6 +104,7 @@ pub fn disks() -> Vec<DiskSnapshot> {
     );
     let failing = Telemetry {
         ata: QueryState::Success(AtaHealth {
+            thresholds_available: false,
             attributes: [
                 (0x01, 100, 100, 0),
                 (0x03, 96, 94, 0),
@@ -122,6 +123,7 @@ pub fn disks() -> Vec<DiskSnapshot> {
                 (0xC7, 200, 200, 0),
             ]
             .map(|(id, current, worst, raw)| AtaAttribute {
+                threshold: None,
                 id,
                 flags: 0,
                 current,
@@ -190,7 +192,7 @@ pub fn disks() -> Vec<DiskSnapshot> {
     ]
 }
 
-pub fn macrovip() -> Dashboard {
+pub fn macrovip_disks() -> Vec<DiskSnapshot> {
     let identity = identity(
         "fixture:macrovip",
         "MACROVIP MV240GB",
@@ -213,6 +215,7 @@ pub fn macrovip() -> Dashboard {
     ]
     .into_iter()
     .map(|(id, value)| AtaAttribute {
+        threshold: None,
         id,
         current: 100,
         worst: 100,
@@ -220,12 +223,17 @@ pub fn macrovip() -> Dashboard {
         raw: value.to_le_bytes()[..6].try_into().unwrap(),
     })
     .collect();
-    let telemetry = Telemetry {
-        ata: QueryState::Success(AtaHealth { attributes }),
-        ..Default::default()
-    };
+    let mut telemetry = Telemetry::default();
+    telemetry.retain_ata(AtaHealth {
+        thresholds_available: false,
+        attributes,
+    });
     let reading = ready_reading(&identity, telemetry, &History::default());
+    vec![DiskSnapshot { identity, reading }]
+}
+
+pub fn macrovip() -> Dashboard {
     let mut dashboard = Dashboard::default();
-    dashboard.apply(Update::Disks(vec![DiskSnapshot { identity, reading }]), NOW);
+    dashboard.apply(Update::Disks(macrovip_disks()), NOW);
     dashboard
 }

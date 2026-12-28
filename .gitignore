@@ -1,4 +1,3 @@
 /target/
 /dist/
 .mise.local.toml
-scripts/__pycache__/

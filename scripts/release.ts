@@ -43,12 +43,12 @@ function main([command, ...argv]: string[]) {
     case "linker-check":
       for (const arch of architectures) console.log(arch + ": " + msvc(arch).linker);
       return;
-    case "tests": return cargo("x64", ["test", "--all-targets", "--all-features", "--target", targets.x64]);
+    case "tests": return cargo("x64", ["test", "--workspace", "--all-targets", "--all-features", "--target", targets.x64]);
     case "compile":
     case "clippy":
       for (const arch of architectures) {
         const lint = command === "clippy";
-        cargo(arch, [lint ? "clippy" : "check", "--all-targets", "--all-features", "--target", targets[arch],
+        cargo(arch, [lint ? "clippy" : "check", "--workspace", "--all-targets", "--all-features", "--target", targets[arch],
           ...(lint ? ["--", "-D", "warnings"] : [])]);
       }
       return;

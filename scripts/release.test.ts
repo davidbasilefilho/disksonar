@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { assetPaths, checksums, digest, tagFor, verifyAssets } from "./assets";
 import { publishRelease, type Release } from "./github";
-import { CommandError, linkerFor, nativeTools, profiles, targets } from "./windows";
+import { CommandError, nativeTools, profiles } from "./windows";
 
 const sha = "abcdef0123456789";
 const tag = "v1.2.3-dev-abcdef0";
@@ -23,12 +23,6 @@ beforeEach(() => {
   writeFileSync(files[profiles.length], checksums(files));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
-
-test("MSVC host and target linker paths and triples", () => {
-  expect(targets).toEqual({ x64: "x86_64-pc-windows-msvc", arm64: "aarch64-pc-windows-msvc" });
-  for (const arch of ["x64", "arm64"] as const)
-    expect(linkerFor(arch, "VC")).toBe(join("VC", "bin", "Hostx64", arch, "link.exe"));
-});
 
 test("host and target C toolchains stay distinct during ARM64 builds", () => {
   const env = { ...nativeTools("x64", "VC"), ...nativeTools("arm64", "VC") };

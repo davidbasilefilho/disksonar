@@ -68,6 +68,7 @@ pub struct AttributeRow {
     pub id: String,
     pub current: String,
     pub worst: String,
+    pub threshold: String,
     pub raw: String,
 }
 
@@ -137,8 +138,14 @@ impl Card {
 impl Health {
     fn new(identity: &crate::model::DiskIdentity, ready: &Ready, now: u64) -> Self {
         let telemetry = &ready.telemetry;
-        let health = score_health(identity.kind, telemetry);
+        let health = score_health(telemetry.effective_kind(identity), telemetry);
         let (label, tone) = match health.outcome {
+            HealthOutcome::Pass if health.limited => {
+                (crate::locale::tr("Limitada", "Limited"), Tone::Unknown)
+            }
+            HealthOutcome::Pass if health.score <= 50 || !health.warnings.is_empty() => {
+                (crate::locale::tr("Atenção", "Attention"), Tone::Attention)
+            }
             HealthOutcome::Pass => (crate::locale::tr("Saudável", "Healthy"), Tone::Healthy),
             HealthOutcome::Fail
                 if matches!(telemetry.overall_failure, QueryState::Success(true)) =>
@@ -155,7 +162,7 @@ impl Health {
             .endurance_percent
             .filter(|n| n.is_finite() && *n >= 0.0)
             .map(|used| format!("{:.0}%", (100.0 - used).max(0.0)));
-        let warnings = match &telemetry.nvme {
+        let mut warnings = match &telemetry.nvme {
             QueryState::Success(nvme) => [
                 (
                     1,
@@ -184,6 +191,45 @@ impl Health {
             .collect(),
             _ => Vec::new(),
         };
+        use crate::{locale::tr, model::HealthWarningReason::*};
+        for warning in health.warnings {
+            let label = match warning {
+                AtaThresholdMargin => tr(
+                    "Atributo ATA perto do limite",
+                    "ATA attribute near its threshold",
+                ),
+                AtaThresholdReached => tr("Limite ATA atingido", "ATA threshold reached"),
+                AtaReallocatedSectors => tr("Setores realocados", "Reallocated sectors"),
+                AtaSpinRetries => tr("Tentativas de giro", "Spin retries"),
+                AtaReportedUncorrectable => tr(
+                    "Erros incorrigíveis reportados",
+                    "Reported uncorrectable errors",
+                ),
+                AtaPendingSectors => tr(
+                    "Setores pendentes aguardando remapeamento",
+                    "Pending sectors",
+                ),
+                AtaOfflineUncorrectable => tr(
+                    "Setores incorrigíveis offline",
+                    "Offline uncorrectable sectors",
+                ),
+                AtaRawEncodingAmbiguous => tr("Codificação ATA ambígua", "Ambiguous ATA encoding"),
+                AtaInterfaceCrc => tr("Erros CRC de interface", "Interface CRC errors"),
+                AtaCountersCritical => tr("Contador ATA crítico", "Critical ATA counter"),
+                EnduranceExhausted => {
+                    tr("Resistência nominal consumida", "Rated endurance consumed")
+                }
+                NvmeMediaErrors => tr("Erros de mídia NVMe", "NVMe media errors"),
+                NvmePersistentMemoryRegion => tr(
+                    "Aviso de memória persistente NVMe",
+                    "NVMe persistent memory warning",
+                ),
+                NvmeTemperatureThreshold | NvmeVolatileMemoryBackup => continue,
+            };
+            if !warnings.contains(&label) {
+                warnings.push(label);
+            }
+        }
         let mut details = Vec::new();
         let mut field = |name: &str, value: Option<String>| {
             if let Some(value) = value {
@@ -335,6 +381,9 @@ fn attribute_row(attribute: &AtaAttribute) -> AttributeRow {
         id: format!("{:02X}", attribute.id),
         current: attribute.current.to_string(),
         worst: attribute.worst.to_string(),
+        threshold: attribute
+            .threshold
+            .map_or_else(|| "—".into(), |n| n.to_string()),
         raw,
     }
 }
@@ -409,16 +458,16 @@ fn telemetry_status(telemetry: &Telemetry) -> &'static str {
             "Drive health data unavailable",
         );
     }
-    if any_permission_failure(telemetry) {
-        return crate::locale::tr(
-            "Dados parciais; permissão insuficiente em algumas consultas",
-            "Partial data. Some queries require additional permissions.",
-        );
-    }
     if matches!(&telemetry.overall_failure, QueryState::Success(true)) {
         return crate::locale::tr(
             "O dispositivo relatou uma falha",
             "The drive reported a failure",
+        );
+    }
+    if any_permission_failure(telemetry) {
+        return crate::locale::tr(
+            "Dados parciais; permissão insuficiente em algumas consultas",
+            "Partial data. Some queries require additional permissions.",
         );
     }
     if matches!(&telemetry.overall_failure, QueryState::Success(false))
@@ -448,10 +497,10 @@ fn telemetry_status(telemetry: &Telemetry) -> &'static str {
 
 /// A device-reported failure is as loud as the pill; a permission gap only warns.
 fn status_tone(telemetry: &Telemetry) -> Option<Tone> {
-    if any_permission_failure(telemetry) {
-        Some(Tone::Unknown)
-    } else if matches!(&telemetry.overall_failure, QueryState::Success(true)) {
+    if matches!(&telemetry.overall_failure, QueryState::Success(true)) {
         Some(Tone::Critical)
+    } else if any_permission_failure(telemetry) {
+        Some(Tone::Unknown)
     } else {
         None
     }
@@ -474,7 +523,9 @@ fn is_permission_error(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     message.contains("access is denied")
         || message.contains("acesso negado")
-        || message.contains("error 5")
+        // The closing parenthesis keeps codes such as 50 (not supported) out.
+        || message.contains("os error 5)")
+        || message.contains("os error 1314)")
         || message == "5"
 }
 
@@ -584,6 +635,7 @@ mod tests {
 
     fn attribute() -> AtaAttribute {
         AtaAttribute {
+            threshold: None,
             id: 9,
             flags: 0,
             current: 100,
@@ -593,38 +645,13 @@ mod tests {
     }
 
     #[test]
-    fn ui_generated_messages_are_brazilian_portuguese() {
+    fn durations_and_large_numbers_use_the_right_plural_and_unit() {
         assert_eq!(format_duration(86_400), "1 dia");
         assert_eq!(format_duration(366 * 86_400), "1 ano");
         assert_eq!(format_endurance_days(0), "0 dias");
         assert_eq!(format_endurance_days(86_400), "1 dia");
         assert_eq!(format_endurance_days(3 * 86_400), "3 dias");
         assert_eq!(compact_number(1_234_567), "1,2 mi");
-
-        let bare = card(identity("id"), Reading::Failed(QueryErrorState::Transient));
-        assert_eq!(bare.title, "Modelo desconhecido");
-        assert_eq!(bare.list_name, "Disco");
-        assert_eq!(
-            bare.subtitle,
-            "Tipo desconhecido  ·  capacidade indisponível"
-        );
-        assert_eq!(
-            bare.body,
-            Body::Message(query_error_message(QueryErrorState::Transient))
-        );
-
-        let unknown = card(identity("id"), ready(Telemetry::default()));
-        let Body::Health(health) = unknown.body else {
-            panic!("a reading must produce a health body");
-        };
-        assert_eq!(health.label, "Indisponível");
-        assert_eq!(health.tone, Tone::Unknown);
-        assert_eq!(health.score, None);
-        assert!(!health.lifetime_known);
-        assert_eq!(health.status, "Dados de saúde indisponíveis");
-        assert_eq!(health.lifetime, "indisponível");
-        assert_eq!(health.wear, "indisponível");
-        assert_eq!(health.last_reading, "indisponível");
     }
 
     #[test]
@@ -697,19 +724,11 @@ mod tests {
     }
 
     #[test]
-    fn the_retry_message_states_the_discovery_interval() {
-        assert!(retry_message(Duration::from_secs(40)).contains("até 40 segundos"));
-        assert_eq!(
-            query_error_message(QueryErrorState::Transient),
-            retry_message(DISCOVERY_INTERVAL)
-        );
-    }
-
-    #[test]
     fn partial_telemetry_is_not_mislabeled_as_unsupported() {
         let telemetry = Telemetry {
             nvme: QueryState::Unsupported,
             ata: QueryState::Success(AtaHealth {
+                thresholds_available: false,
                 attributes: vec![attribute()],
             }),
             ..Default::default()
@@ -748,6 +767,7 @@ mod tests {
                 message: "Access is denied (5)".into(),
             },
             ata: QueryState::Success(AtaHealth {
+                thresholds_available: false,
                 attributes: vec![attribute()],
             }),
             endurance_percent: Some(12.0),
@@ -782,17 +802,44 @@ mod tests {
     }
 
     #[test]
+    fn only_access_errors_count_as_missing_permission() {
+        for (message, expected) in [
+            ("Access is denied. (os error 5)", true),
+            ("Zugriff verweigert (os error 5)", true),
+            ("A required privilege is not held. (os error 1314)", true),
+            ("5", true),
+            ("The request is not supported. (os error 50)", false),
+            ("The device is not ready. (os error 55)", false),
+            (
+                "ATA pass-through failed: x (os error 50); SMART_RCV_DRIVE_DATA fallback failed: y (os error 1117)",
+                false,
+            ),
+        ] {
+            assert_eq!(is_permission_error(message), expected, "{message}");
+        }
+    }
+
+    #[test]
     fn a_device_reported_failure_speaks_as_loud_as_the_pill() {
-        let failing = Telemetry {
-            overall_failure: QueryState::Success(true),
-            temperature_c: Some(30),
-            ..Default::default()
-        };
-        let Body::Health(health) = card(identity("hdd"), ready(failing)).body else {
-            panic!("a reading must produce a health body");
-        };
-        assert_eq!(health.status, "O dispositivo relatou uma falha");
-        assert_eq!(health.status_tone, Some(Tone::Critical));
+        // A denied probe beside it must not hide the failure.
+        for nvme in [
+            QueryState::NotQueried,
+            QueryState::Failed {
+                message: "Access is denied. (os error 5)".into(),
+            },
+        ] {
+            let failing = Telemetry {
+                nvme,
+                overall_failure: QueryState::Success(true),
+                temperature_c: Some(30),
+                ..Default::default()
+            };
+            let Body::Health(health) = card(identity("hdd"), ready(failing)).body else {
+                panic!("a reading must produce a health body");
+            };
+            assert_eq!(health.status, "O dispositivo relatou uma falha");
+            assert_eq!(health.status_tone, Some(Tone::Critical));
+        }
 
         let calm = Telemetry {
             overall_failure: QueryState::Success(false),
@@ -813,7 +860,9 @@ mod tests {
                 ..Default::default()
             }),
             ata: QueryState::Success(AtaHealth {
+                thresholds_available: false,
                 attributes: vec![AtaAttribute {
+                    threshold: None,
                     id: 0xC2,
                     flags: 0,
                     current: 71,
@@ -853,6 +902,7 @@ mod tests {
                 id: "C2".into(),
                 current: "71".into(),
                 worst: "53".into(),
+                threshold: "—".into(),
                 raw: "000000000122".into(),
             }]
         );

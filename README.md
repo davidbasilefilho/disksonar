@@ -36,3 +36,5 @@ mise run validation
 ```
 
 O [guia de desenvolvimento](docs/desenvolvimento.md) cobre hooks, testes e capturas com fixtures. O [guia de releases](docs/releases.md) cobre os perfis, canais e a promoção estável.
+
+O código é distribuído sob a [licença MIT](LICENSE).

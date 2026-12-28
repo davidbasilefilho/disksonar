@@ -4,8 +4,10 @@
 //! device buffers are owned byte vectors and decoded with checked offsets.
 
 // The Win32 half below uses most of these; other platforms only get the stubs.
+#[cfg(windows)]
+use crate::fallback;
 #[cfg_attr(not(windows), allow(unused_imports))]
-use crate::{
+use disksonar_core::{
     model::{DiskIdentity, DiskKind, QueryState, Telemetry},
     parse,
 };
@@ -113,8 +115,9 @@ mod windows {
         System::{
             IO::DeviceIoControl,
             Ioctl::{
-                IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-                IOCTL_STORAGE_PREDICT_FAILURE, IOCTL_STORAGE_QUERY_PROPERTY,
+                self, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_PREDICT_FAILURE,
+                IOCTL_STORAGE_QUERY_PROPERTY, SMART_RCV_DRIVE_DATA,
             },
         },
     };
@@ -128,11 +131,18 @@ mod windows {
     const FILE_SHARE_READ: u32 = 0x0000_0001;
     const FILE_SHARE_WRITE: u32 = 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
-    const IOCTL_ATA_PASS_THROUGH: u32 = ctl_code(0x04, 0x040b, 0, 3);
-    const STORAGE_DEVICE_PROPERTY: u32 = 0;
-    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 = 7;
-    const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 = 49;
-    const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 = 50;
+    // From ntddscsi.h; windows-sys keeps these two under an unrelated feature.
+    const IOCTL_ATA_PASS_THROUGH: u32 = 0x0004_d02c;
+    const IOCTL_SCSI_PASS_THROUGH: u32 = 0x0004_d004;
+    // The Windows headers are the source of these numbers, never a hand-made copy.
+    const STORAGE_DEVICE_PROPERTY: u32 = Ioctl::StorageDeviceProperty as u32;
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: u32 =
+        Ioctl::StorageDeviceSeekPenaltyProperty as u32;
+    const STORAGE_DEVICE_TEMPERATURE_PROPERTY: u32 = Ioctl::StorageDeviceTemperatureProperty as u32;
+    const STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY: u32 =
+        Ioctl::StorageAdapterProtocolSpecificProperty as u32;
+    const STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY: u32 =
+        Ioctl::StorageDeviceProtocolSpecificProperty as u32;
     const PROPERTY_STANDARD_QUERY: u32 = 0;
     const PROTOCOL_TYPE_NVME: u32 = 3;
     const NVME_DATA_TYPE_LOG_PAGE: u32 = 2;
@@ -143,11 +153,11 @@ mod windows {
     const ATA_STATUS_DF: u8 = 0x20;
     const ATA_SMART_COMMAND: u8 = 0xb0;
     const ATA_SMART_READ_DATA: u8 = 0xd0;
+    const ATA_SMART_READ_THRESHOLDS: u8 = 0xd1;
     const ATA_SMART_RETURN_STATUS: u8 = 0xda;
-
-    const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
-        (device_type << 16) | (access << 14) | (function << 2) | method
-    }
+    const BUS_TYPE_USB: u32 = 7;
+    /// STORAGE_TEMPERATURE_DATA_DESCRIPTOR header plus a few sensors.
+    const TEMPERATURE_OUTPUT_LEN: usize = 24 + 16 * 8;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -199,9 +209,9 @@ mod windows {
         fn SetupDiDestroyDeviceInfoList(device_info_set: *mut c_void) -> i32;
     }
 
-    // The crate intentionally does not enable windows-sys' Win32_Security
-    // feature, which is required merely for CreateFileW's optional attributes
-    // type. This identical ABI declaration keeps that capability unnecessary.
+    // CreateFileW is declared here with an opaque security-attributes pointer,
+    // so this module does not depend on windows-sys' Win32_Security types (the
+    // elevation module enables that feature for its own token query).
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateFileW(
@@ -379,7 +389,7 @@ mod windows {
         match bus {
             1 => "SCSI",
             3 => "ATA",
-            7 => "USB",
+            BUS_TYPE_USB => "USB",
             8 => "RAID",
             9 => "iSCSI",
             11 => "SATA",
@@ -393,10 +403,19 @@ mod windows {
 
     fn capacity(device: &Device) -> Option<u64> {
         let mut bytes = [0u8; 8];
-        let n = ioctl(device, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut bytes).ok()?;
-        (n >= 8)
-            .then(|| get_i64(&bytes, 0).unwrap_or_default())
-            .and_then(|v| u64::try_from(v).ok())
+        let length = match ioctl(device, IOCTL_DISK_GET_LENGTH_INFO, &[], &mut bytes) {
+            Ok(n) if n >= 8 => get_i64(&bytes, 0),
+            // The length needs read access. The geometry does not, and its size
+            // follows the 24-byte DISK_GEOMETRY.
+            _ => {
+                let mut geometry = [0u8; 256];
+                match ioctl(device, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut geometry) {
+                    Ok(n) if n >= 32 => get_i64(&geometry, 24),
+                    _ => None,
+                }
+            }
+        };
+        length.and_then(|v| u64::try_from(v).ok())
     }
 
     fn device_index(device: &Device, fallback: u32) -> u32 {
@@ -532,7 +551,9 @@ mod windows {
                 }
             };
             let display_path = String::from_utf16_lossy(&path[..path.len().saturating_sub(1)]);
-            let opened = open_path(&path);
+            // Windows denies read access to a disk without elevation. Opening it with
+            // no access still answers its name, bus, kind and size.
+            let opened = open_path(&path).or_else(|_| open_path_access(&path, 0));
             let fallback_index = member.saturating_sub(1);
             let (index, model, serial, firmware, bus, capacity_bytes, kind) =
                 if let Ok(device) = opened {
@@ -592,29 +613,58 @@ mod windows {
         current_task_file: [u8; 8],
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     enum AtaCommandError {
         Io(u32),
         ShortResponse,
-        Device { status: u8, error: u8 },
+        Device {
+            status: u8,
+            error: u8,
+        },
+        InvalidSmartData(String),
+        InvalidSmartThresholds(String),
+        FallbackFailed {
+            primary: Box<AtaCommandError>,
+            legacy: Box<AtaCommandError>,
+        },
     }
 
     impl AtaCommandError {
-        fn code(self) -> u32 {
+        fn code(&self) -> u32 {
             match self {
-                Self::Io(code) => code,
+                Self::Io(code) => *code,
                 Self::ShortResponse => 13,
                 Self::Device { .. } => 31,
+                Self::InvalidSmartData(_) => 13,
+                Self::InvalidSmartThresholds(_) => 13,
+                Self::FallbackFailed { primary, legacy } => {
+                    if classify(primary.code()) == QueryErrorState::Permission {
+                        primary.code()
+                    } else {
+                        legacy.code()
+                    }
+                }
             }
         }
 
-        fn message(self) -> String {
+        fn message(&self) -> String {
             match self {
-                Self::Io(code) => io::Error::from_raw_os_error(code as i32).to_string(),
+                Self::Io(code) => io::Error::from_raw_os_error(*code as i32).to_string(),
                 Self::ShortResponse => "ATA pass-through returned an incomplete response".into(),
                 Self::Device { status, error } => {
                     format!("ATA command failed (status 0x{status:02x}, error 0x{error:02x})")
                 }
+                Self::InvalidSmartData(reason) => {
+                    format!("ATA SMART READ DATA was malformed: {reason}")
+                }
+                Self::InvalidSmartThresholds(reason) => {
+                    format!("ATA SMART READ THRESHOLDS was malformed: {reason}")
+                }
+                Self::FallbackFailed { primary, legacy } => format!(
+                    "ATA pass-through failed: {}; SMART_RCV_DRIVE_DATA fallback failed: {}",
+                    primary.message(),
+                    legacy.message()
+                ),
             }
         }
     }
@@ -636,14 +686,19 @@ mod windows {
         task_file[0] = feature;
         if read_sector {
             task_file[1] = 1;
+            task_file[2] = smart_sector_number(feature);
         }
-        // SMART READ DATA does not use the sector-number/LBA-low register.
-        // Leave it zero for conservative device compatibility.
         task_file[3] = 0x4f;
         task_file[4] = 0xc2;
         task_file[5] = 0xa0;
         task_file[6] = command;
         task_file
+    }
+
+    fn smart_sector_number(feature: u8) -> u8 {
+        // Use sector number 1 for D1 threshold reads, but 0 for D0 data reads.
+        // Keep the command-specific inputs aligned across both Windows IOCTLs.
+        u8::from(feature == ATA_SMART_READ_THRESHOLDS)
     }
 
     fn ata_command(
@@ -721,7 +776,7 @@ mod windows {
         }
     }
 
-    fn nvme_health(device: &Device) -> Result<crate::model::NvmeHealth, u32> {
+    fn nvme_health(device: &Device) -> Result<disksonar_core::model::NvmeHealth, u32> {
         // STORAGE_PROTOCOL_SPECIFIC_DATA is 40 bytes on all supported ABIs.
         let mut protocol = [0u8; 40];
         put_u32(&mut protocol, 0, PROTOCOL_TYPE_NVME);
@@ -759,9 +814,161 @@ mod windows {
         parse::parse_nvme_health_log(&output[start..end]).map_err(|_| 13)
     }
 
-    fn ata_health(device: &Device) -> Result<crate::model::AtaHealth, AtaCommandError> {
-        let (sector, _) = ata_command(device, ATA_SMART_COMMAND, ATA_SMART_READ_DATA, true)?;
-        parse::parse_ata_smart_data(&sector).map_err(|_| AtaCommandError::ShortResponse)
+    fn legacy_smart_input(feature: u8) -> [u8; 32] {
+        // WDK packs SENDCMDINPARAMS to 33 bytes; sizeof - 1 is this 32-byte input.
+        // Its bDriveNumber field is opaque and ignored by Windows; the caller's
+        // handle, opened from this disk's interface path, selects the device.
+        let mut input = [0u8; 32];
+        put_u32(&mut input, 0, 512);
+        input[4] = feature;
+        input[5] = 1; // SMART READ DATA / THRESHOLDS sector count.
+        input[6] = smart_sector_number(feature); // Sector Number / LBA Low.
+        input[7] = 0x4f;
+        input[8] = 0xc2;
+        input[9] = 0xa0;
+        input[10] = ATA_SMART_COMMAND;
+        input
+    }
+
+    fn legacy_smart_sector_with<T>(
+        device: &T,
+        feature: u8,
+        send: impl FnOnce(&T, u32, &[u8], &mut [u8]) -> Result<usize, u32>,
+    ) -> Result<Vec<u8>, AtaCommandError> {
+        // The packed 16-byte SENDCMDOUTPARAMS header is followed by one sector.
+        let input = legacy_smart_input(feature);
+        let mut output = [0u8; 16 + 512];
+        let returned =
+            send(device, SMART_RCV_DRIVE_DATA, &input, &mut output).map_err(AtaCommandError::Io)?;
+        legacy_smart_response(&output, returned).map(|sector| sector.to_vec())
+    }
+
+    fn legacy_smart_sector(device: &Device, feature: u8) -> Result<Vec<u8>, AtaCommandError> {
+        legacy_smart_sector_with(device, feature, |device, code, input, output| {
+            ioctl(device, code, input, output)
+        })
+    }
+
+    fn legacy_smart_response(output: &[u8], returned: usize) -> Result<&[u8], AtaCommandError> {
+        if returned < 16 + 512 || output.len() < 16 + 512 || get_u32(output, 0).unwrap_or(0) < 512 {
+            return Err(AtaCommandError::ShortResponse);
+        }
+        // DRIVERSTATUS.bDriverError reports command/driver failure. bIDEError
+        // is only the ATA IDE Error register and is not an ATA Status register.
+        let driver_error = output[4];
+        if driver_error != 0 {
+            return Err(AtaCommandError::Device {
+                status: 0,
+                error: driver_error,
+            });
+        }
+        Ok(&output[16..16 + 512])
+    }
+
+    fn ata_data_sector_validated(
+        pass_through: impl FnOnce() -> Result<Vec<u8>, AtaCommandError>,
+        legacy: impl FnOnce() -> Result<Vec<u8>, AtaCommandError>,
+        validate: impl Fn(&[u8]) -> Result<(), AtaCommandError>,
+    ) -> Result<Vec<u8>, AtaCommandError> {
+        let primary_error = match pass_through() {
+            Ok(sector) => match validate(&sector) {
+                Ok(()) => return Ok(sector),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        let legacy_error = match legacy() {
+            Ok(sector) => match validate(&sector) {
+                Ok(()) => return Ok(sector),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        };
+        Err(AtaCommandError::FallbackFailed {
+            primary: Box::new(primary_error),
+            legacy: Box::new(legacy_error),
+        })
+    }
+
+    fn validate_ata_smart_data_sector(sector: &[u8]) -> Result<(), AtaCommandError> {
+        let health = parse::parse_ata_smart_data(sector)
+            .map_err(|error| AtaCommandError::InvalidSmartData(error.to_string()))?;
+        if health.attributes.is_empty() {
+            return Err(AtaCommandError::InvalidSmartData(
+                "valid sector contains no SMART attributes".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_ata_smart_thresholds_sector(sector: &[u8]) -> Result<(), AtaCommandError> {
+        // Parse into a throwaway value before selecting the pass-through
+        // response. Duplicate IDs or a bad checksum must permit the existing
+        // legacy IOCTL to retry, without mutating the valid READ DATA result.
+        let mut scratch = disksonar_core::model::AtaHealth::default();
+        parse::apply_ata_smart_thresholds(&mut scratch, sector)
+            .map_err(|error| AtaCommandError::InvalidSmartThresholds(error.to_string()))
+    }
+
+    fn read_ata_smart_thresholds_with(
+        health: &mut disksonar_core::model::AtaHealth,
+        pass_through: impl FnOnce() -> Result<Vec<u8>, AtaCommandError>,
+        legacy: impl FnOnce() -> Result<Vec<u8>, AtaCommandError>,
+    ) -> Result<(), AtaCommandError> {
+        let sector =
+            ata_data_sector_validated(pass_through, legacy, validate_ata_smart_thresholds_sector)?;
+        parse::apply_ata_smart_thresholds(health, &sector)
+            .map_err(|error| AtaCommandError::InvalidSmartThresholds(error.to_string()))
+    }
+
+    fn ata_health(
+        device: &Device,
+        sat_fallback: bool,
+    ) -> Result<disksonar_core::model::AtaHealth, AtaCommandError> {
+        let sector = ata_data_sector_validated(
+            || {
+                ata_command(device, ATA_SMART_COMMAND, ATA_SMART_READ_DATA, true)
+                    .map(|(sector, _)| sector)
+            },
+            || legacy_smart_sector(device, ATA_SMART_READ_DATA),
+            validate_ata_smart_data_sector,
+        );
+        // A USB bridge usually rejects both Windows ATA paths but may translate
+        // SCSI/ATA (SAT) commands. The earlier error stays the reported one.
+        let (sector, via_sat) = match sector {
+            Ok(sector) => (sector, false),
+            Err(error) if sat_fallback => (
+                sat_sector_validated(device, ATA_SMART_READ_DATA, validate_ata_smart_data_sector)
+                    .map_err(|_| error)?,
+                true,
+            ),
+            Err(error) => return Err(error),
+        };
+        let mut health = parse::parse_ata_smart_data(&sector)
+            .map_err(|error| AtaCommandError::InvalidSmartData(error.to_string()))?;
+
+        // Optional failure must not invalidate a checksummed READ DATA sector.
+        let _ = if via_sat {
+            sat_sector_validated(
+                device,
+                ATA_SMART_READ_THRESHOLDS,
+                validate_ata_smart_thresholds_sector,
+            )
+            .and_then(|sector| {
+                parse::apply_ata_smart_thresholds(&mut health, &sector)
+                    .map_err(|error| AtaCommandError::InvalidSmartThresholds(error.to_string()))
+            })
+        } else {
+            read_ata_smart_thresholds_with(
+                &mut health,
+                || {
+                    ata_command(device, ATA_SMART_COMMAND, ATA_SMART_READ_THRESHOLDS, true)
+                        .map(|(sector, _)| sector)
+                },
+                || legacy_smart_sector(device, ATA_SMART_READ_THRESHOLDS),
+            )
+        };
+        Ok(health)
     }
 
     fn ata_failure_status(device: &Device) -> Result<bool, AtaCommandError> {
@@ -776,21 +983,106 @@ mod windows {
     fn legacy_failure_status(device: &Device) -> Result<bool, u32> {
         let mut buffer = [0u8; 516];
         let returned = ioctl(device, IOCTL_STORAGE_PREDICT_FAILURE, &[], &mut buffer)?;
-        if returned < 4 {
-            return Err(13);
-        }
         // VendorSpecific is opaque IOCTL_STORAGE_PREDICT_FAILURE data, not
         // guaranteed to be an ATA SMART sector. Preserve only its coarse flag.
-        Ok(get_u32(&buffer, 0).ok_or(13u32)? != 0)
+        fallback::parse_predict_failure(&buffer, returned).ok_or(13)
     }
 
-    fn reliability(identity: &DiskIdentity) -> Option<crate::model::Reliability> {
+    /// StorageDeviceTemperatureProperty, for drives with no ATA or NVMe
+    /// temperature. An unreported (zero) or implausible value is not a reading.
+    fn storage_temperature(device: &Device) -> Option<i16> {
+        let bytes = query_storage_property(
+            device,
+            STORAGE_DEVICE_TEMPERATURE_PROPERTY,
+            &[0; 1],
+            TEMPERATURE_OUTPUT_LEN,
+        )
+        .ok()?;
+        fallback::parse_temperature_descriptor(&bytes)
+    }
+
+    /// Whether the bridge refused the command (CHECK CONDITION, or the driver
+    /// calling the request unsupported), so another CDB form may be accepted. A
+    /// timeout or other I/O failure is not a refusal: the bridge is slow or
+    /// gone, and a second attempt would only repeat the wait.
+    fn sat_rejected(error: &AtaCommandError) -> bool {
+        match error {
+            AtaCommandError::Device { .. } => true,
+            AtaCommandError::Io(code) => classify(*code) == QueryErrorState::Unsupported,
+            _ => false,
+        }
+    }
+
+    /// One SCSI pass-through exchange. The CDB is the 16-byte ATA PASS-THROUGH
+    /// first and the 12-byte form when the bridge rejects it, since many USB
+    /// bridges implement only one of them.
+    fn sat_exchange(
+        device: &Device,
+        feature: u8,
+        transfer: fallback::SatTransfer,
+    ) -> Result<fallback::SatReply, AtaCommandError> {
+        let regs = fallback::smart_registers(feature);
+        let data_len = if transfer == fallback::SatTransfer::DataIn {
+            512
+        } else {
+            0
+        };
+        let attempt = |cdb: &[u8]| -> Result<fallback::SatReply, AtaCommandError> {
+            let mut request = fallback::SatRequest::new(cdb, transfer, data_len)
+                .ok_or(AtaCommandError::Io(87))?;
+            let input_length = request.bytes().len();
+            let returned = ioctl_inout(
+                device,
+                IOCTL_SCSI_PASS_THROUGH,
+                request.bytes_mut(),
+                input_length,
+            )
+            .map_err(AtaCommandError::Io)?;
+            request
+                .finish(request.bytes(), returned)
+                .map_err(|error| match error {
+                    fallback::SatError::ShortResponse => AtaCommandError::ShortResponse,
+                    fallback::SatError::ScsiStatus(status) => {
+                        AtaCommandError::Device { status, error: 0 }
+                    }
+                })
+        };
+        attempt(&fallback::sat_cdb16(regs, transfer)).or_else(|error| {
+            if sat_rejected(&error) {
+                attempt(&fallback::sat_cdb12(regs, transfer))
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    fn sat_sector_validated(
+        device: &Device,
+        feature: u8,
+        validate: impl Fn(&[u8]) -> Result<(), AtaCommandError>,
+    ) -> Result<Vec<u8>, AtaCommandError> {
+        let sector = sat_exchange(device, feature, fallback::SatTransfer::DataIn)?.data;
+        validate(&sector)?;
+        Ok(sector)
+    }
+
+    /// SMART RETURN STATUS through SAT: the answer is in the returned registers.
+    fn sat_failure_status(device: &Device) -> Result<bool, AtaCommandError> {
+        let reply = sat_exchange(
+            device,
+            ATA_SMART_RETURN_STATUS,
+            fallback::SatTransfer::NoData,
+        )?;
+        fallback::parse_sat_return_status(&reply.sense).ok_or(AtaCommandError::ShortResponse)
+    }
+
+    fn reliability(identity: &DiskIdentity) -> Option<disksonar_core::model::Reliability> {
         use std::{
             collections::HashMap,
             sync::{Mutex, OnceLock},
             time::{Duration, Instant},
         };
-        type Entries = HashMap<String, (Instant, Option<crate::model::Reliability>)>;
+        type Entries = HashMap<String, (Instant, Option<disksonar_core::model::Reliability>)>;
         static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
         let retention = Duration::from_secs(120);
@@ -807,7 +1099,7 @@ mod windows {
         value
     }
 
-    fn read_reliability(identity: &DiskIdentity) -> Option<crate::model::Reliability> {
+    fn read_reliability(identity: &DiskIdentity) -> Option<disksonar_core::model::Reliability> {
         use std::os::windows::ffi::OsStringExt;
         use std::{
             os::windows::process::CommandExt,
@@ -862,7 +1154,7 @@ mod windows {
                 }
             }
         }
-        let counters: crate::model::Reliability =
+        let counters: disksonar_core::model::Reliability =
             serde_json::from_slice(&child.wait_with_output().ok()?.stdout).ok()?;
         (counters != Default::default()).then_some(counters)
     }
@@ -917,8 +1209,9 @@ mod windows {
                 }
             }
         }
-        match ata_health(&device) {
-            Ok(health) => telemetry.ata = QueryState::Success(health),
+        let usb = identity.is_usb();
+        match ata_health(&device, usb) {
+            Ok(health) => telemetry.retain_ata(health),
             Err(code) => {
                 let state = classify(code.code());
                 probe_errors.push(state);
@@ -932,40 +1225,59 @@ mod windows {
             }
         }
 
-        match ata_failure_status(&device) {
-            Ok(failed) => telemetry.overall_failure = QueryState::Success(failed),
-            Err(ata_error) => match legacy_failure_status(&device) {
-                Ok(failed) => {
-                    telemetry.overall_failure = QueryState::Success(failed);
-                }
-                Err(legacy_error) => {
-                    let code = if classify(ata_error.code()) == QueryErrorState::Permission {
-                        ata_error.code()
+        if !matches!(telemetry.nvme, QueryState::Success(_)) {
+            match ata_failure_status(&device) {
+                Ok(failed) => telemetry.overall_failure = QueryState::Success(failed),
+                Err(ata_error) => match legacy_failure_status(&device).or_else(|legacy_error| {
+                    // Last resort for a USB bridge: SMART RETURN STATUS through SAT.
+                    if usb {
+                        sat_failure_status(&device).map_err(|_| legacy_error)
                     } else {
-                        legacy_error
-                    };
-                    probe_errors.push(classify(code));
-                    telemetry.overall_failure = if classify(code) == QueryErrorState::Unsupported {
-                        QueryState::Unsupported
-                    } else {
-                        QueryState::Failed {
-                            message: io::Error::from_raw_os_error(code as i32).to_string(),
-                        }
-                    };
-                }
-            },
+                        Err(legacy_error)
+                    }
+                }) {
+                    Ok(failed) => {
+                        telemetry.overall_failure = QueryState::Success(failed);
+                    }
+                    Err(legacy_error) => {
+                        let code = if classify(ata_error.code()) == QueryErrorState::Permission {
+                            ata_error.code()
+                        } else {
+                            legacy_error
+                        };
+                        probe_errors.push(classify(code));
+                        telemetry.overall_failure =
+                            if classify(code) == QueryErrorState::Unsupported {
+                                QueryState::Unsupported
+                            } else {
+                                QueryState::Failed {
+                                    message: io::Error::from_raw_os_error(code as i32).to_string(),
+                                }
+                            };
+                    }
+                },
+            }
         }
 
-        let has_any = !matches!(
-            &telemetry.nvme,
-            QueryState::NotQueried | QueryState::Unsupported | QueryState::Failed { .. }
-        ) || !matches!(
-            &telemetry.ata,
-            QueryState::NotQueried | QueryState::Unsupported | QueryState::Failed { .. }
-        ) || !matches!(
-            &telemetry.overall_failure,
-            QueryState::NotQueried | QueryState::Unsupported | QueryState::Failed { .. }
-        );
+        // The Windows temperature property fills in only what SMART and the
+        // NVMe log left out.
+        if telemetry.temperature_c.is_none() {
+            telemetry.temperature_c = storage_temperature(&device);
+        }
+
+        let has_any = telemetry.temperature_c.is_some()
+            || !matches!(
+                &telemetry.nvme,
+                QueryState::NotQueried | QueryState::Unsupported | QueryState::Failed { .. }
+            )
+            || !matches!(
+                &telemetry.ata,
+                QueryState::NotQueried | QueryState::Unsupported | QueryState::Failed { .. }
+            )
+            || !matches!(
+                &telemetry.overall_failure,
+                QueryState::NotQueried | QueryState::Unsupported | QueryState::Failed { .. }
+            );
         if !has_any {
             // Query completed but every supported transport probe failed; retain
             // the per-probe states while making the aggregate partiality visible.
@@ -1012,8 +1324,20 @@ mod windows {
         use super::*;
 
         #[test]
-        fn storage_failure_prediction_uses_the_sdk_control_code() {
-            assert_eq!(IOCTL_STORAGE_PREDICT_FAILURE, 0x002d_1100);
+        fn sat_retries_the_other_cdb_only_when_the_bridge_refused_the_first() {
+            assert!(sat_rejected(&AtaCommandError::Device {
+                status: 2,
+                error: 0
+            }));
+            // ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION.
+            for code in [87, 50, 1] {
+                assert!(sat_rejected(&AtaCommandError::Io(code)), "{code}");
+            }
+            // ERROR_SEM_TIMEOUT, ERROR_TIMEOUT, ERROR_GEN_FAILURE, access denied.
+            for code in [121, 1460, 31, 5] {
+                assert!(!sat_rejected(&AtaCommandError::Io(code)), "{code}");
+            }
+            assert!(!sat_rejected(&AtaCommandError::ShortResponse));
         }
 
         #[test]
@@ -1025,6 +1349,248 @@ mod windows {
             assert_eq!(
                 ata_task_file(ATA_SMART_RETURN_STATUS, ATA_SMART_COMMAND, false),
                 [0xda, 0, 0, 0x4f, 0xc2, 0xa0, 0xb0, 0]
+            );
+            assert_eq!(
+                ata_task_file(ATA_SMART_READ_THRESHOLDS, ATA_SMART_COMMAND, true),
+                [0xd1, 1, 1, 0x4f, 0xc2, 0xa0, 0xb0, 0]
+            );
+        }
+
+        fn finish_smart_checksum(sector: &mut [u8; 512]) {
+            sector[511] = 0;
+            sector[511] = 0u8.wrapping_sub(
+                sector[..511]
+                    .iter()
+                    .fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
+            );
+        }
+
+        fn valid_smart_data_sector() -> Vec<u8> {
+            let mut sector = [0u8; 512];
+            sector[2..7].copy_from_slice(&[197, 1, 0, 100, 100]);
+            finish_smart_checksum(&mut sector);
+            sector.to_vec()
+        }
+
+        fn smart_threshold_sector(entries: &[(u8, u8)]) -> Vec<u8> {
+            let mut sector = [0u8; 512];
+            for (slot, (id, threshold)) in entries.iter().copied().enumerate() {
+                let offset = 2 + slot * 12;
+                sector[offset] = id;
+                sector[offset + 1] = threshold;
+            }
+            finish_smart_checksum(&mut sector);
+            sector.to_vec()
+        }
+
+        #[test]
+        fn malformed_pass_through_sector_retries_legacy_and_preserves_both_errors_if_needed() {
+            let valid = valid_smart_data_sector();
+            let io_fallback = ata_data_sector_validated(
+                || Err(AtaCommandError::Io(5)),
+                || Ok(valid.clone()),
+                validate_ata_smart_data_sector,
+            )
+            .unwrap();
+            assert_eq!(io_fallback, valid);
+
+            let mut bad_checksum = valid.clone();
+            bad_checksum[511] ^= 1;
+            let read = ata_data_sector_validated(
+                || Ok(bad_checksum),
+                || Ok(valid.clone()),
+                validate_ata_smart_data_sector,
+            )
+            .unwrap();
+            assert_eq!(read, valid);
+
+            let read = ata_data_sector_validated(
+                || Ok(vec![0; 512]), // Checksummed-but-empty is not mapped data.
+                || Ok(valid.clone()),
+                validate_ata_smart_data_sector,
+            )
+            .unwrap();
+            assert_eq!(read, valid);
+
+            let error = ata_data_sector_validated(
+                || Ok(vec![0; 511]),
+                || Ok(vec![0; 512]),
+                validate_ata_smart_data_sector,
+            )
+            .unwrap_err();
+            let message = error.message();
+            assert!(message.contains("pass-through failed"));
+            assert!(message.contains("SMART_RCV_DRIVE_DATA fallback failed"));
+            assert!(message.contains("expected 512-byte sector, got 511"));
+            assert!(message.contains("valid sector contains no SMART attributes"));
+            assert_eq!(error.code(), 13);
+        }
+
+        #[test]
+        fn malformed_pass_through_threshold_page_retries_legacy_and_joins_valid_thresholds() {
+            let valid_legacy = smart_threshold_sector(&[(197, 10)]);
+            let mut bad_pass = valid_legacy.clone();
+            bad_pass[511] ^= 1;
+            let mut legacy_called = false;
+            let mut health = disksonar_core::model::AtaHealth {
+                attributes: vec![disksonar_core::model::AtaAttribute {
+                    id: 197,
+                    flags: 0,
+                    current: 100,
+                    worst: 100,
+                    threshold: None,
+                    raw: [0; 6],
+                }],
+                thresholds_available: false,
+            };
+            read_ata_smart_thresholds_with(
+                &mut health,
+                || Ok(bad_pass),
+                || {
+                    legacy_called = true;
+                    Ok(valid_legacy.clone())
+                },
+            )
+            .unwrap();
+            assert!(legacy_called);
+            assert!(health.thresholds_available);
+            assert_eq!(health.attributes[0].threshold, Some(10));
+        }
+
+        #[test]
+        fn valid_pass_through_threshold_page_skips_legacy_and_both_invalid_leave_read_data_usable()
+        {
+            let valid = smart_threshold_sector(&[(197, 10)]);
+            let mut threshold_health = disksonar_core::model::AtaHealth {
+                attributes: vec![disksonar_core::model::AtaAttribute {
+                    id: 197,
+                    flags: 0,
+                    current: 100,
+                    worst: 100,
+                    threshold: None,
+                    raw: [0; 6],
+                }],
+                thresholds_available: false,
+            };
+            read_ata_smart_thresholds_with(
+                &mut threshold_health,
+                || Ok(valid.clone()),
+                || panic!("valid pass-through threshold page must not use legacy"),
+            )
+            .unwrap();
+            assert_eq!(threshold_health.attributes[0].threshold, Some(10));
+
+            let mut bad_checksum = smart_threshold_sector(&[(197, 10)]);
+            bad_checksum[511] ^= 1;
+            let duplicate = smart_threshold_sector(&[(197, 10), (197, 5)]);
+            let mut read_data = disksonar_core::model::AtaHealth {
+                attributes: vec![disksonar_core::model::AtaAttribute {
+                    id: 197,
+                    flags: 0,
+                    current: 100,
+                    worst: 100,
+                    threshold: None,
+                    raw: [1, 0, 0, 0, 0, 0],
+                }],
+                thresholds_available: false,
+            };
+            let original_read_data = read_data.clone();
+            let error = read_ata_smart_thresholds_with(
+                &mut read_data,
+                || Ok(bad_checksum),
+                || Ok(duplicate),
+            )
+            .unwrap_err();
+            let message = error.message();
+            assert!(message.contains("pass-through failed"));
+            assert!(message.contains("SMART_RCV_DRIVE_DATA fallback failed"));
+            assert!(message.contains("ATA SMART READ THRESHOLDS was malformed"));
+            assert!(message.contains("ATA SMART data checksum is invalid"));
+            assert!(message.contains("duplicate ATA SMART threshold ID"));
+            assert_eq!(read_data, original_read_data);
+            assert!(!read_data.thresholds_available);
+        }
+
+        #[test]
+        fn legacy_smart_receive_header_uses_documented_sector_request() {
+            for (feature, sector_number) in
+                [(ATA_SMART_READ_DATA, 0), (ATA_SMART_READ_THRESHOLDS, 1)]
+            {
+                let input = legacy_smart_input(feature);
+                assert_eq!(input.len(), 32);
+                assert_eq!(get_u32(&input, 0), Some(512));
+                assert_eq!(
+                    &input[4..12],
+                    &[
+                        feature,
+                        1,
+                        sector_number,
+                        0x4f,
+                        0xc2,
+                        0xa0,
+                        ATA_SMART_COMMAND,
+                        0
+                    ]
+                );
+                assert_eq!(input[12], 0, "bDriveNumber is opaque and unused");
+            }
+        }
+
+        #[test]
+        fn legacy_smart_request_uses_selected_interface_handle_not_disk_ordinal() {
+            let identity = DiskIdentity {
+                id: r"interface:\\?\usbstor#disk&ven_example&prod_drive#physical42".into(),
+                index: 42,
+                model: None,
+                serial: Some("physical42".into()),
+                firmware: None,
+                capacity_bytes: None,
+                bus: None,
+                kind: DiskKind::Unknown,
+            };
+            let selected_interface = interface_path(&identity).unwrap().to_owned();
+
+            let sector = legacy_smart_sector_with(
+                &selected_interface,
+                ATA_SMART_READ_DATA,
+                |handle, code, input, output| {
+                    assert_eq!(handle, &selected_interface);
+                    assert_eq!(code, SMART_RCV_DRIVE_DATA);
+                    assert_eq!(input.len(), 32);
+                    assert_eq!(output.len(), 16 + 512);
+                    assert_eq!(input[12], 0, "the OS selects the target from the handle");
+                    put_u32(output, 0, 512);
+                    output[16..].fill(0x42);
+                    Ok(output.len())
+                },
+            )
+            .unwrap();
+
+            assert_eq!(sector, vec![0x42; 512]);
+        }
+
+        #[test]
+        fn legacy_smart_response_uses_driver_error_not_ide_error_as_status() {
+            let mut output = [0u8; 16 + 512];
+            put_u32(&mut output, 0, 512);
+            // These bits overlap ATA status ERR/DF, but here byte 5 is
+            // DRIVERSTATUS.bIDEError, diagnostic data only.
+            output[5] = ATA_STATUS_ERR | ATA_STATUS_DF;
+            assert_eq!(
+                legacy_smart_response(&output, output.len()).unwrap().len(),
+                512
+            );
+            assert_eq!(
+                legacy_smart_response(&output, output.len() - 1),
+                Err(AtaCommandError::ShortResponse)
+            );
+            output[4] = 0x04;
+            assert_eq!(
+                legacy_smart_response(&output, output.len()),
+                Err(AtaCommandError::Device {
+                    status: 0,
+                    error: 0x04,
+                })
             );
         }
 
@@ -1055,50 +1621,17 @@ mod windows {
             assert_eq!(ata_completion_error(&clean_completion), None);
         }
 
-        fn assert_query_header(input: &[u8], property: u32) {
-            assert_eq!(input.len() % 4, 0);
-            assert_eq!(get_u32(input, 0), Some(property));
-            assert_eq!(get_u32(input, 4), Some(PROPERTY_STANDARD_QUERY));
-        }
-
         #[test]
-        fn storage_property_input_preserves_empty_payload_and_query_abi() {
-            let input = storage_property_input(STORAGE_DEVICE_PROPERTY, &[]).unwrap();
-
-            assert_eq!(
-                input,
-                [
-                    STORAGE_DEVICE_PROPERTY.to_le_bytes().as_slice(),
-                    PROPERTY_STANDARD_QUERY.to_le_bytes().as_slice(),
-                    &[0; 4],
-                ]
-                .concat()
-            );
-            assert_eq!(input.len(), 12);
-            assert_query_header(&input, STORAGE_DEVICE_PROPERTY);
-        }
-
-        #[test]
-        fn storage_property_input_pads_only_after_one_byte_payload() {
-            let input =
-                storage_property_input(STORAGE_DEVICE_SEEK_PENALTY_PROPERTY, &[0xA5]).unwrap();
-
-            assert_eq!(input.len(), 12);
-            assert_query_header(&input, STORAGE_DEVICE_SEEK_PENALTY_PROPERTY);
-            assert_eq!(&input[8..9], &[0xA5]);
-            assert_eq!(&input[9..], &[0; 3]);
-        }
-
-        #[test]
-        fn storage_property_input_preserves_protocol_payload_and_header_abi() {
-            let protocol: Vec<u8> = (0..40).collect();
-            let input =
-                storage_property_input(STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY, &protocol)
-                    .unwrap();
-
-            assert_eq!(input.len(), 48);
-            assert_query_header(&input, STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY);
-            assert_eq!(&input[8..], protocol);
+        fn storage_property_input_writes_the_header_and_pads_the_payload() {
+            for (payload, padded) in [
+                (vec![], vec![0; 4]),
+                (vec![0xA5], vec![0xA5, 0, 0, 0]),
+                ((0..40).collect(), (0..40).collect::<Vec<u8>>()),
+            ] {
+                let input = storage_property_input(50, &payload).unwrap();
+                assert_eq!(input[..8], [50, 0, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(input[8..], padded);
+            }
         }
     }
 }

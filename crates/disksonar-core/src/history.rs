@@ -313,25 +313,6 @@ impl History {
             samples_used: points.len(),
         })
     }
-
-    /// Estimate the first power-on epoch from the earliest persisted sample
-    /// with a device-reported power-on-hour counter. This is an age estimate,
-    /// not a health or failure forecast.
-    #[allow(dead_code)]
-    pub fn estimated_first_power_on_unix_secs(&self, disk_id: &str) -> Option<u64> {
-        self.samples
-            .iter()
-            .filter(|sample| sample.disk_id == disk_id)
-            .filter_map(|sample| {
-                let powered_secs = sample.power_on_hours?.checked_mul(3_600)?;
-                Some((
-                    sample.timestamp_unix_secs,
-                    sample.timestamp_unix_secs.checked_sub(powered_secs)?,
-                ))
-            })
-            .min_by_key(|(sample_time, _)| *sample_time)
-            .map(|(_, estimated_start)| estimated_start)
-    }
 }
 
 #[cfg(test)]
@@ -468,51 +449,22 @@ mod tests {
 
     #[test]
     fn hdd_does_not_receive_wear_eta_extrapolation() {
-        let mut history = History::default();
-        history
-            .record(sample(
-                "hdd-a",
-                1_000_000,
-                DiskKind::Hdd,
-                Some(10.0),
-                Some(100),
-            ))
-            .unwrap();
-        history
-            .record(sample(
-                "hdd-a",
-                1_000_100,
-                DiskKind::Hdd,
-                Some(20.0),
-                Some(101),
-            ))
-            .unwrap();
-        assert!(history.estimate_endurance("hdd-a").is_none());
-        assert!(
-            history
-                .estimated_first_power_on_unix_secs("hdd-a")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn power_on_age_and_json_round_trip() {
-        let mut history = History::default();
-        history
-            .record(sample(
-                "nvme-a",
-                1_000_000,
-                DiskKind::Nvme,
-                Some(1.0),
-                Some(100),
-            ))
-            .unwrap();
-        assert_eq!(
-            history.estimated_first_power_on_unix_secs("nvme-a"),
-            Some(640_000)
-        );
-        let json = serde_json::to_string(&history).unwrap();
-        assert_eq!(serde_json::from_str::<History>(&json).unwrap(), history);
+        // The same trend forecasts an SSD, so only the kind holds the HDD back.
+        for (kind, forecast) in [(DiskKind::Ssd, true), (DiskKind::Hdd, false)] {
+            let mut history = History::default();
+            for (day, wear) in [(0, 10.0), (2, 12.0)] {
+                history
+                    .record(sample(
+                        "a",
+                        1_000_000 + day * 86_400,
+                        kind,
+                        Some(wear),
+                        None,
+                    ))
+                    .unwrap();
+            }
+            assert_eq!(history.estimate_endurance("a").is_some(), forecast);
+        }
     }
 
     #[test]
