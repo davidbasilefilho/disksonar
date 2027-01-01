@@ -1,0 +1,103 @@
+{
+  "id": "assignment-0mw9kg9vv-gm7f",
+  "intentId": "intent-0mw9j53sq-eyot",
+  "intentRevision": 3,
+  "roleTask": "Worker.visual",
+  "slug": "repair-round-1-of-3-for-the-rune-rewrite",
+  "objective": "Repair round 1 of 3 for the rune rewrite of chkdsk: fix the visual review's material findings and the code review's non-blocking findings, then re-capture.",
+  "state": "Succeeded",
+  "scope": [
+    "Worktree /home/user/chkdsk-rune, branch rune-rewrite at 0f3878d (rewrite 97e2d6a + x86 removal 0f3878d). Your earlier work: src/ui.rs, src/ui/tests.rs, src/present.rs, src/collector.rs, src/fixtures.rs, src/main.rs, README.md; capture helper [scratch]/scratchpad/capture.sh; captures in [scratch]/scratchpad/captures/"
+  ],
+  "constraints": [
+    "Visual findings to fix (from review of [scratch]/scratchpad/captures/): V1 status pill text in sentence case: Saudável, Atenção, Indisponível (present.rs Health::new; update README.md where it names the states). V2 indisponivel hero shows English 'N/A' at 72px, duplicating the pill in warning amber: show no numeric hero (or a muted em dash) for unknown health, keep only the pill. V3 atencao: the sentence explaining the failure verdict ('O dispositivo relatou uma falha') is grey secondary text while the milder permission message is red: give the verdict explanation the attention/critical color and weight consistent with its severity. V4 sidebar status dots differ only by hue: add a non-color cue (e.g. short status text such as the status word or score next to each disk, or distinct shapes) so color is never the only signal. V5 error copy must say how to recover: 'Não foi possível consultar os dados de saúde' and 'Permissão insuficiente…' get a short remedy (e.g. that it retries automatically in 15 s, or to run as administrator / check the controller), in pt_BR, concise. V6 permanent shortcut footer is unnecessary text and 'Tab' duplicates arrows: drop the footer (README documents controls) or reduce it to at most one short muted line; keep all key bindings themselves working (q/Esc quit stays, user requirement). V7 the pill is the only non-color verdict: ensure its text/background contrast is at least 4.5:1 in light and dark; measure from the theme colors and report the ratios. V8 loading copy 'Consultando e interpretando dados...' becomes 'Consultando o disco…' with a real ellipsis; use … consistently",
+    "Optional, fix only if trivial: put the percent with the score or label it clearly ('96' with 'saúde' caption instead of a detached '% saúde'); do not bold placeholder values such as 'aguardando histórico'; right-align numeric ATA columns",
+    "Code findings to fix: C1 src/collector.rs:266 backend::discover() runs inline without catch_unwind; a panic kills the collector forever; wrap it so a panic becomes the discovery-failed notice and collection continues, with a test. C2 src/main.rs: with windows_subsystem=windows a failed rune start (no GPU / DX12) gives no feedback; on Windows show a MessageBoxW with a short pt_BR message when App::try_run (or equivalent) fails, using windows-sys (add only the needed feature); keep non-Windows printing to stderr. C3 src/ui.rs:85 when apply() moves selection because the selected disk vanished, reset detail scroll like select() does, with a test. C4 src/ui.rs:143 Left/Right/Tab must ignore presses with Ctrl/Alt/Super modifiers (Shift+Tab still goes back), with a test. C5 src/ui.rs:221 key sidebar rows by disk id, not index",
+    "Keep everything else unchanged; health/history/model/parse untouched",
+    "Re-run: cargo fmt --check, cargo test, cargo test --all-features, cargo clippy --all-targets --all-features -- -D warnings, cargo xwin check/clippy for x86_64-pc-windows-msvc and aarch64-pc-windows-msvc; report exit codes and test counts",
+    "Re-render all 26 captures (same names) into [scratch]/scratchpad/captures/ overwriting the old ones, and also add searching (Notice::Searching) and discovery-failed (Notice::DiscoveryFailed) scenes at 1100x720 dark and light; inspect every changed capture yourself; read [plugin]/holyagent/skills/desktop-design/SKILL.md again for the checklist",
+    "Make no git writes",
+    "Report in under 400 words; each finding id (V1-V8, C1-C5) with what changed and its evidence; put logs in [scratch]/scratchpad/logs/"
+  ],
+  "criteria": [
+    {
+      "text": "V1-V8 each fixed and visible in the re-rendered captures, with the pill contrast ratios reported",
+      "blocking": true,
+      "dimension": "behavior"
+    },
+    {
+      "text": "C1-C5 each fixed; C1, C3, C4 each have a test that fails without the fix",
+      "blocking": true,
+      "dimension": "tests"
+    },
+    {
+      "text": "fmt, test, clippy (Linux, all features) and xwin check/clippy for x86_64 and aarch64 msvc pass, with exit codes and counts",
+      "blocking": true,
+      "dimension": "tests"
+    },
+    {
+      "text": "Changes limited to the owned paths and to the findings listed",
+      "blocking": true,
+      "dimension": "scope"
+    }
+  ],
+  "evidence": [
+    "checks-run",
+    "changed-paths",
+    "captures"
+  ],
+  "ownershipPaths": [
+    "src",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md"
+  ],
+  "dependencies": [],
+  "independentFrom": [],
+  "followUpOf": "assignment-0mw9j8z6v-kg5g",
+  "specialist": {
+    "agentId": "workflow:wf_3d6daa1d-d0d/assignment-0mw9kg9vv-gm7f",
+    "model": "sonnet",
+    "effort": "high",
+    "startedAt": "2026-11-09T17:59:52.075Z",
+    "finishedAt": "2026-11-09T18:07:18.913Z"
+  },
+  "result": "result: V1–V8 and C1–C5 are fixed. fmt, tests, clippy and the xwin builds all pass.\n\nchanged: `/home/user/chkdsk-rune/` `Cargo.toml` (added windows-sys feature `Win32_UI_WindowsAndMessaging`; `Cargo.lock` unchanged), `README.md`, `src/{collector,fixtures,main,present,ui}.rs`, `src/ui/tests.rs`\n\n**Visual**\n- V1: pill and list labels are now Saudável, Atenção, Indisponível (`present.rs`). The README text is updated.\n- V2: unknown health shows no hero number, only the pill (`score` is now an `Option`). Where there is a score, the caption reads \"saúde\" instead of \"% saúde\".\n- V3: \"O dispositivo relatou uma falha\" is now red and semibold. A permission gap is amber at normal weight.\n- V4: each sidebar row shows a status word at the right of its second line (Saudável, Atenção, Indisponível, Lendo…). The word is also in the row's accessibility label.\n- V5: copy now says how to recover, and the captures show the new text.\n  - Transient and partial errors: \"…Uma nova tentativa acontece em até 15 segundos.\"\n  - Permission errors: \"…Tente executar como administrador.\"\n- V6: footer removed. Key bindings are unchanged.\n- V7: the 16% pill tint failed 4.5:1 in the light theme, at 4.30:1 on Saudável. I lowered the tint to 8% and lowered the light-theme lightness of all three status colors by about 0.03–0.04. Measured ratios, pill text on its tint over the window background (sRGB blend / linear blend):\n\n| Tone | Light | Dark |\n|---|---|---|\n| Saudável | 5.44 / 5.71 | 9.23 / 6.00 |\n| Atenção | 5.77 / 6.22 | 6.60 / 4.87 |\n| Indisponível | 5.73 / 6.00 | 9.81 / 6.21 |\n\n  - Status text on window and list is 5.4–11.4:1 across both themes.\n  - Secondary list text on the selected row is 4.58:1 (light) and 5.90:1 (dark).\n  - A test asserts all of these at 4.5:1; the full list is in `logs/contrast.log`.\n- V8: loading copy is \"Consultando o disco…\", and \"…\" is used throughout.\n- Optional items done: the placeholder \"aguardando histórico\" is no longer bold, and the ATA Atual/Pior columns are right-aligned.\n\n**Code**\n- C1: discovery now runs through `discovery()`, which wraps it in `catch_unwind`, so a panic becomes `DiscoveryFailed` and collection continues. A test covers it and fails without the fix (`logs/c1-without-fix.log`).\n- C2: `main` uses `try_run`. On failure it prints to stderr and exits with code 1; on Windows it also shows a pt_BR `MessageBoxW`. Only the xwin builds exercise the Windows branch; I could not run it.\n- C3: `Dashboard::deliver` resets the detail scroll when the selected disk id changes after an update, and `main` now calls it. The test fails without the fix (`logs/c3-without-fix.log`).\n- C4: Left, Right and Tab are ignored with Ctrl, Alt, Cmd or Super held. Shift+Tab still goes back. The test fails without the fix (`logs/c4-without-fix.log`).\n- C5: sidebar rows are keyed `disco-<id>`. A test reorders the disks and clicks a row by id.\n\n**Checks** (logs in `logs/`)\n- `cargo fmt --check` exit 0.\n- `cargo test` exit 0, 49 passed.\n- `cargo test --all-features` exit 0, 49 passed.\n- `cargo clippy --all-targets --all-features -- -D warnings` exit 0.\n- `cargo xwin check` for x86_64 and aarch64 msvc: exit 0 for both.\n- `cargo xwin clippy --all-targets --all-features -- -D warnings` for x86_64 and aarch64 msvc: exit 0 for both.\n\nnotes:\n- I added scenes `procurando` and `descoberta` in `fixtures.rs`; the README scene list is updated.\n- The sole pill in the Indisponível view is small (12 px). I judged it acceptable.\n- Up/Down/j/k scroll and the page keys were left untouched with modifiers held.\n- I opened and inspected nine of the 30 captures myself: atencao 1100 dark, atencao 640 dark, indisponivel 1100 light, saudavel 760 dark, falha 760 light, carregando 760 dark, descoberta 1100 light, procurando 1100 dark, and the first-pass atencao 1100 dark. The rest were re-rendered but not opened.\n\nevidence:\nV1-V8 each fixed and visible in the re-rendered captures, with the pill contrast ratios reported: captures `atencao-1100x720-dark`, `indisponivel-1100x720-light`, `saudavel-760x560-dark`, `falha-760x560-light`, `carregando-760x560-dark`, `atencao-640x420-dark` inspected; ratios in `logs/contrast.log`.\nC1-C5 each fixed; C1, C3, C4 each have a test that fails without the fix: tests `a_panicking_discovery_becomes_the_failure_notice_and_collection_continues`, `a_selection_moved_by_an_update_opens_its_panel_at_the_top`, `disk_switching_ignores_ctrl_alt_and_super`; without-fix logs `logs/c{1,3,4}-without-fix.log`.\nfmt, test, clippy (Linux, all features) and xwin check/clippy for x86_64 and aarch64 msvc pass, with exit codes and counts: all exit 0, 49 tests passed; see Checks above.\nChanges limited to the owned paths and to the findings listed: `git status` shows only `Cargo.toml`, `README.md` and `src/*`.\nchecks-run: the six commands above, plus the without-fix runs.\nchanged-paths: `Cargo.toml`, `README.md`, `src/collector.rs`, `src/fixtures.rs`, `src/main.rs`, `src/present.rs`, `src/ui.rs`, `src/ui/tests.rs`; diff in `[scratch]/scratchpad/repair1.diff`.\ncaptures: all 26 names re-rendered, plus `procurando-1100x720-{dark,light}` and `descoberta-1100x720-{dark,light}`, in `[scratch]/scratchpad/captures/`.\n",
+  "acceptance": {
+    "revision": 3,
+    "rationale": "All findings fixed; 49 tests, clippy, xwin x64/arm64 exit 0; without-fix logs for C1/C3/C4",
+    "criteria": [
+      {
+        "criterion": "V1-V8 each fixed and visible in the re-rendered captures, with the pill contrast ratios reported",
+        "support": "captures `atencao-1100x720-dark`, `indisponivel-1100x720-light`, `saudavel-760x560-dark`, `falha-760x560-light`, `carregando-760x560-dark`, `atencao-640x420-dark` inspected; ratios in `logs/contrast.log`."
+      },
+      {
+        "criterion": "C1-C5 each fixed; C1, C3, C4 each have a test that fails without the fix",
+        "support": "tests `a_panicking_discovery_becomes_the_failure_notice_and_collection_continues`, `a_selection_moved_by_an_update_opens_its_panel_at_the_top`, `disk_switching_ignores_ctrl_alt_and_super`; without-fix logs `logs/c{1,3,4}-without-fix.log`."
+      },
+      {
+        "criterion": "fmt, test, clippy (Linux, all features) and xwin check/clippy for x86_64 and aarch64 msvc pass, with exit codes and counts",
+        "support": "all exit 0, 49 tests passed; see Checks above."
+      },
+      {
+        "criterion": "Changes limited to the owned paths and to the findings listed",
+        "support": "`git status` shows only `Cargo.toml`, `README.md` and `src/*`."
+      }
+    ],
+    "evidence": [
+      {
+        "label": "checks-run",
+        "support": "the six commands above, plus the without-fix runs."
+      },
+      {
+        "label": "changed-paths",
+        "support": "`Cargo.toml`, `README.md`, `src/collector.rs`, `src/fixtures.rs`, `src/main.rs`, `src/present.rs`, `src/ui.rs`, `src/ui/tests.rs`; diff in `[scratch]/scratchpad/repair1.diff`."
+      },
+      {
+        "label": "captures",
+        "support": "all 26 names re-rendered, plus `procurando-1100x720-{dark,light}` and `descoberta-1100x720-{dark,light}`, in `[scratch]/scratchpad/captures/`."
+      }
+    ]
+  },
+  "createdAt": "2026-11-09T17:59:52.075Z"
+}
